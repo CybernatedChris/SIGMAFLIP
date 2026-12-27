@@ -37,7 +37,7 @@ The DCIM structure for the 3DS is very much the same as the DSi, just different 
 | Video support? | ❌ | ✔ |
 | File Format | JPEG only | PNG, JPEG/JPG, WEBP, BMP (Still Images) MP4 AVI MOV MKV GIF (Video Frames)|
 | Last Activity | around 2019 to 2022 | 2026 and beyond (until I say so) |
-| Other known features | Resizing, widecut, and proportionate images, DPI optimization | More resizing options such as title layout, additional filters, black/white/custom backgrounds, display inversion, DCIM tree or SFPart_X tree exporting layouts, 3DS support, pit.bin deletion/detection confirmation, video export watermark, continuous frame/image exporting|
+| Other known features | Resizing, widecut, and proportionate images, DPI optimization | More resizing options such as title layout, additional filters, black/white/custom backgrounds, display inversion, DCIM tree or SFPart_X tree exporting layouts, 3DS support, auto pit.bin deletion, separate highlight layers, video export watermark, continuous frame/image exporting|
 
 *Works natively under Wine <br />
 **Desktop only
@@ -74,38 +74,37 @@ python main.py
 ```
 
 ## Screenshots
-<img width="502" height="632" alt="videoselector" src="https://github.com/user-attachments/assets/57c2a652-aa81-4451-abdf-3f9adda5f250" />
-<img width="502" height="632" alt="videoselectorgrid" src="https://github.com/user-attachments/assets/dd5eb2d4-c299-4fd0-b2bd-991d32051f56" />
-<img width="502" height="632" alt="imageselector" src="https://github.com/user-attachments/assets/083ce05a-21e2-462d-8f20-fbd0fa9c3be9" />
-<img width="502" height="632" alt="imgselectorbulkpreview" src="https://github.com/user-attachments/assets/6b4f1c35-c63e-4b69-9e38-5d33df13be1d" />
+<img width="502" height="652" alt="videopreview" src="https://github.com/user-attachments/assets/57f49ad2-1951-4510-8977-d35832545b5d" />
+<img width="502" height="652" alt="videopreviewtiles" src="https://github.com/user-attachments/assets/c141ec6b-4c8c-4405-97dc-e47665e3016f" />
+<img width="502" height="652" alt="imagepreview" src="https://github.com/user-attachments/assets/63d77290-d581-4ba2-ba34-576c2b979a3c" />
+<img width="482" height="712" alt="newgridviewimageselector" src="https://github.com/user-attachments/assets/1b16fac0-e960-44e6-8f28-a8fb1f1cef7a" />
 
-###### Screenshots as of v1
+
+###### Screenshots as of v1.4
 
 ## Video Demos
-### Running on Windows 10 LTSC 21h2
-https://github.com/user-attachments/assets/b0c372c4-e0da-4705-a62d-e6118309216f
-###### Demo video as of v1
+### Running on Windows 10 22H2
+
+
+https://github.com/user-attachments/assets/9e2297c7-49e7-442e-bb67-1baf85f2d0d5
+##### Usage with the exe version and on melonDS
+
+https://github.com/user-attachments/assets/207b9a6a-fb30-494b-ace5-4c700dc1d8e0
+##### Usage with the exe version and on a 3DS
 
 ### Running on Hannah Montana Linux 26
-https://github.com/user-attachments/assets/0b2bb66f-1678-4088-b2b9-e8ef4a67d861
-###### Demo video as of v1.2.1
 
+https://github.com/user-attachments/assets/0ee907e4-f77b-4ac9-8c5d-e226bc104fe9
+##### Usage with the AppImage and on melonDS
+
+###### Demo videos as of v1.4
 
 ## Limitations
-### Flipnote Memory Saver filter
-
-The Flipnote Memory Saver filter is experimental. When you use the filter in Flipnote Studio, you must move the cursor at any of these spots, depending if you applied display inversion: <br />
-<h3 align="center">
-  <img width="350" height="526" alt="memsavelocator" src="https://github.com/user-attachments/assets/677546e2-63b8-4a66-8a07-afdfe8e98dd8" />
-  <img width="350" height="526" alt="memsavelocatorinvertoption" src="https://github.com/user-attachments/assets/19a8eb2f-5bf3-456e-ad1b-e8f1f362cccb" />
-</h3>
-Picture without display inversion is on the left, picture with display inversion is on the right. You can revert the inverted picture back by changing the page to black on Flipnote Studio.
-Your image may appear darker/lighter than expected, use the contrast settings.
 
 ### Video/GIF Frame Exporting
-Sometimes, videos/GIFs could have a low frame count. When you increase your speed, your videos/GIFs may have the same frame count resulting your flipnote to be faster than what you see *(now unsure as of v1.3.1)*
+In some cases, videos/GIFs can have a low frame count. When you increase your speed, your videos/GIFs may produce fewer frames, resulting your flipnote to be faster than what you see
 
-Video FPS mismatches can produce duplicated frames according to Flipnote Speed
+Video frames can produce duplicates depending if frames and the frame speed have a mismatch
 
 ## Special Thanks
 - cimo95: inspiration of the SIGMAFLIP [(see SignaPic DSi here)](https://gbatemp.net/threads/signapic-dsi-simple-step-to-import-any-jpg-images-into-nintendo-dsi.552288/)
