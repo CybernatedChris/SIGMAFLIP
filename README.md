@@ -25,7 +25,7 @@ By pure accident. The story is, I thought that I can use this tool to only split
 The purpose is to obviously convert frames or pictures into a readable DSi format... To give some idea, perhaps record something on your phone and convert it with SIGMAFLIP, or make a stop motion animation with your camera and take all the frames then convert them back into Flipnote Studio (you have the DSi/3DS that does this), make pixel art on your PC, or convert a funny meme and port the frames into SIGMAFLIP, then port every frame back to Flipnote Studio. That's all I can suggest! For the bans, no. The only ban you could get is ***flipnote signing***. Both SIGMAFLIP and SignaPic are DSi JPEG signers, not flipnote encoders.
 
 ## How to use this?
-Choose the dropdown mode between Video Frames or Still Images, then click the <img width=30 src=https://github.com/CybernatedChris/SIGMAFLIP/blob/main/sf/assets/img/upload.png> button. For Video Frames, choose any video supported by SIGMAFLIP, GIFS are considered a video format. For Still Images, uploading one single image can only output HNI_0001.JPG, not the entire folder structure. Otherwise you can upload multiple images and convert and sort them all from there.
+Choose the dropdown mode between Video Frames or Still Images, then click the <img width=30 src=https://github.com/CybernatedChris/SIGMAFLIP/blob/main/sf/assets/img/upload.png> button, or drag and drop your media into SIGMAFLIP, or copy one or multiple images and click "Paste" in Still Image mode. For Video Frames, choose any video supported by SIGMAFLIP, GIFS are considered a video format. For Still Images, uploading one single image can only output HNI_0001.JPG, not the entire folder structure. Otherwise you can upload multiple images and convert and sort them all from there.
 
 ### Importing images onto a 3DS 
 The DCIM structure for the 3DS is very much the same as the DSi, just different naming. Unlike the DSi, **you don't need to delete a pit.bin file. Use the 3DS Camera instead.**
@@ -74,10 +74,10 @@ python main.py
 ```
 
 ## Screenshots
-<img width="502" height="652" alt="videopreview" src="https://github.com/user-attachments/assets/57f49ad2-1951-4510-8977-d35832545b5d" />
-<img width="502" height="652" alt="videopreviewtiles" src="https://github.com/user-attachments/assets/c141ec6b-4c8c-4405-97dc-e47665e3016f" />
-<img width="502" height="652" alt="imagepreview" src="https://github.com/user-attachments/assets/63d77290-d581-4ba2-ba34-576c2b979a3c" />
-<img width="482" height="712" alt="newgridviewimageselector" src="https://github.com/user-attachments/assets/1b16fac0-e960-44e6-8f28-a8fb1f1cef7a" />
+<img width="252" height="327" alt="videopreview" src="https://github.com/user-attachments/assets/57f49ad2-1951-4510-8977-d35832545b5d" />
+<img width="252" height="327" alt="videopreviewtiles" src="https://github.com/user-attachments/assets/c141ec6b-4c8c-4405-97dc-e47665e3016f" />
+<img width="252" height="327" alt="imagepreview" src="https://github.com/user-attachments/assets/63d77290-d581-4ba2-ba34-576c2b979a3c" />
+<img width="282" height="417" alt="newgridviewimageselector" src="https://github.com/user-attachments/assets/1b16fac0-e960-44e6-8f28-a8fb1f1cef7a" />
 
 
 ###### Screenshots as of v1.4
