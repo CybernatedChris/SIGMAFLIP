@@ -19,7 +19,6 @@ _rnd.shuffle(_flat_blue_noise)
 BLUE_NOISE_MATRIX = [_flat_blue_noise[i*64:(i+1)*64] for i in range(64)]
 
 _THRESH_CACHE = {}
-
 _SETUP_CACHE = {}
 
 
@@ -68,10 +67,9 @@ def get_threshold_matrix(mode):
     return thresh, size
 
 def apply_ordered_dither(gray_img, mode, u=-0.25, v=-0.60):
-    """Bayer ordered dithering, halftone, or the Flipnote memory-saver pattern."""
     gray_copy = gray_img.copy()
 
-    if mode == "Flipnote Memory Saver (Experimental)":
+    if mode == "Flipnote Memory Saver":
         img_256 = gray_copy.resize((256, 192), Image.Resampling.LANCZOS)
         pixels = img_256.load()
 
@@ -326,7 +324,6 @@ def _riemersma_inner(buf, path_x, path_y, height, width):
 
 
 def apply_error_diffusion(gray_img, kernel_name):
-    """Applies unrolled error diffusion calculations on grayscale frames using Numba JIT."""
     width, height = gray_img.size
 
     if kernel_name == "Floyd-Steinberg":
@@ -399,7 +396,6 @@ def _build_riemersma_path(width, height):
 
 
 def apply_dot_diffusion(gray_img):
-    """Dot diffusion: processes pixels in a class-matrix order instead of scanline order."""
     width, height = gray_img.size
 
     order_y, order_x = _cached_setup("dot", width, height, lambda: _build_dot_order(width, height))
@@ -410,7 +406,6 @@ def apply_dot_diffusion(gray_img):
 
 
 def apply_riemersma(gray_img):
-    """Riemersma dithering: error diffusion along a serpentine path."""
     width, height = gray_img.size
 
     path_x, path_y = _cached_setup("riemersma", width, height, lambda: _build_riemersma_path(width, height))
@@ -421,9 +416,6 @@ def apply_riemersma(gray_img):
 
 
 def warmup():
-    """Runs each numba kernel once on a tiny image so the JIT compile happens in the
-    background at startup instead of stalling the first export. Signature is what
-    matters to numba, not image size, so an 8x8 probe compiles the real kernels."""
     if not HAS_NUMBA:
         return
     probe = Image.new("L", (8, 8), 128)
@@ -435,7 +427,6 @@ def warmup():
 
 
 def apply_woodcut(gray_img):
-    """High-contrast artistic effect: Sobel edges + thresholded original combined."""
     arr = np.array(gray_img, dtype=np.float32)
 
     padded = np.pad(arr, 1, mode='edge')

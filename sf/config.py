@@ -9,7 +9,8 @@ import tkinter.font as tkfont
 import shutil
 
 import customtkinter as ctk
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageTk
 
 _COPIED_FONTS = []
 
@@ -41,7 +42,7 @@ SUB_COLOR = "#64748B"
 GRID_COLORS = {"dark": ("#151515", "#222522"), "light": ("#f3f4f6", "#e5e7eb")}
 MAX_FRAMES = 999
 SPEED_FPS = {1: 0.5, 2: 1, 3: 2, 4: 4, 5: 6, 6: 12, 7: 20, 8: 30}
-VERSION = "v1.3.2"
+VERSION = "v1.4"
 WARNING_DURATION = 60.0
 
 _FONT_FAMILY_CACHE = os.path.join(tempfile.gettempdir(), "sigmaflip_font_family.json")
@@ -156,17 +157,12 @@ def load_custom_font(root, font_path):
     matches = [f for f in available if word in f.lower()]
     return matches[0] if matches else fallback
 
+
 GLYPH_FAMILY = "Segoe UI Symbol" if IS_WINDOWS else None
 _NAMED_FONTS = {}
 
 
 def symbol_font(family, size, weight="bold", scaling=1.0):
-    """A font spec that can draw glyphs the app font has none of, and nothing else.
-
-    A family list naming a monochrome symbol font first fixes the fallback for that one
-    glyph and leaves the rest of the run in the app font. Tk accepts a family list only
-    through -family and never in a font description, so the run is named once and handed
-    over by name; the cache keeps the name alive, since Tk drops a font nothing holds."""
     px = -round(abs(size) * scaling)
     if GLYPH_FAMILY:
         key = (family, px, weight)
@@ -178,8 +174,6 @@ def symbol_font(family, size, weight="bold", scaling=1.0):
 
 
 def nine_slice(src, size, inset=8):
-    """Resizes a bordered panel by stretching only its flat middle and edges, so the
-    corners and border keep their thickness instead of being squashed by a plain resize."""
     w, h = size
     sw, sh = src.size
     i = max(1, min(inset, sw // 2, sh // 2, w // 2, h // 2))
@@ -187,36 +181,84 @@ def nine_slice(src, size, inset=8):
     out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
     patches = [
-        ((0, 0, i, i), (i, i), (0, 0)),                       
-        ((sw - i, 0, sw, i), (i, i), (w - i, 0)),             
-        ((0, sh - i, i, sh), (i, i), (0, h - i)),             
-        ((sw - i, sh - i, sw, sh), (i, i), (w - i, h - i)),   
-        ((i, 0, sw - i, i), (mw, i), (i, 0)),                 
-        ((i, sh - i, sw - i, sh), (mw, i), (i, h - i)),       
-        ((0, i, i, sh - i), (i, mh), (0, i)),                 
-        ((sw - i, i, sw, sh - i), (i, mh), (w - i, i)),       
-        ((i, i, sw - i, sh - i), (mw, mh), (i, i)),           
+        ((0, 0, i, i), (i, i), (0, 0)),                       # top-left
+        ((sw - i, 0, sw, i), (i, i), (w - i, 0)),             # top-right
+        ((0, sh - i, i, sh), (i, i), (0, h - i)),             # bottom-left
+        ((sw - i, sh - i, sw, sh), (i, i), (w - i, h - i)),   # bottom-right
+        ((i, 0, sw - i, i), (mw, i), (i, 0)),                 # top edge
+        ((i, sh - i, sw - i, sh), (mw, i), (i, h - i)),       # bottom edge
+        ((0, i, i, sh - i), (i, mh), (0, i)),                 # left edge
+        ((sw - i, i, sw, sh - i), (i, mh), (w - i, i)),       # right edge
+        ((i, i, sw - i, sh - i), (mw, mh), (i, i)),           # center
     ]
     for box, dst, pos in patches:
         out.paste(src.crop(box).resize(dst, Image.Resampling.NEAREST), pos)
     return out
 
 
+def _widget_offset_in(widget, ancestor):
+    x, y = 0, 0
+    cur = widget
+    while cur is not None and cur is not ancestor:
+        x += cur.winfo_x()
+        y += cur.winfo_y()
+        parent_name = cur.winfo_parent()
+        if not parent_name:
+            break
+        try:
+            cur = cur.nametowidget(parent_name)
+        except Exception:
+            break
+    if cur is ancestor:
+        return x, y
+    return widget.winfo_rootx() - ancestor.winfo_rootx(), widget.winfo_rooty() - ancestor.winfo_rooty()
+
+
+def _wrap_widget_draw_for_grid(widget):
+    if getattr(widget, "_sf_draw_wrapped", False):
+        return
+    orig_draw = getattr(widget, "_draw", None)
+    if not callable(orig_draw):
+        return
+    widget._sf_draw_wrapped = True
+
+    def _wrapped_draw(*args, **kwargs):
+        res = orig_draw(*args, **kwargs)
+        bg_c = getattr(widget, "_bg_canvas", None)
+        if bg_c is not None:
+            stack_grid(bg_c)
+        c = getattr(widget, "_canvas", None)
+        if c is not None:
+            stack_grid(c)
+        return res
+
+    widget._draw = _wrapped_draw
+
+
+def _hex_to_rgb(hex_color):
+    h = hex_color.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _make_grid_photo(width, height, bg_hex, line_hex, x_off=0, y_off=0):
+    w = max(1, int(width))
+    h = max(1, int(height))
+    arr = np.empty((h, w, 3), dtype=np.uint8)
+    arr[:] = _hex_to_rgb(bg_hex)
+    line_rgb = _hex_to_rgb(line_hex)
+    sx = (-int(x_off)) % 10
+    sy = (-int(y_off)) % 10
+    arr[:, sx::10] = line_rgb
+    arr[sy::10, :] = line_rgb
+    return ImageTk.PhotoImage(Image.fromarray(arr))
+
+
 def draw_grid_lines(canvas, width, height, line_color, tag="grid", x_off=0, y_off=0,
                     x_limit=None):
-    """Stamps the grid pattern onto any canvas, touching only `tag`-tagged items.
-    x_off/y_off are the canvas' origin inside the window, so stamped patterns line up
-    with the window backdrop instead of restarting at every widget edge. x_limit stops the
-    lines short of a control that shares the canvas.
-
-    The lines are parked just above the widget's own fill, not at the top of the canvas:
-    Tk has no alpha, so a transparent CTk widget still paints an opaque fill over its
-    canvas and the grid has to clear it, but the top of the stack belongs to whatever the
-    control draws itself (a dropdown arrow, a checkmark). stack_grid does the parking."""
     canvas.delete(tag)
     grid_spacing = 10
-    start_x = -(int(x_off) % grid_spacing)
-    start_y = -(int(y_off) % grid_spacing)
+    start_x = (-int(x_off)) % grid_spacing
+    start_y = (-int(y_off)) % grid_spacing
     across = width + grid_spacing if x_limit is None else x_limit
     for x in range(start_x, across, grid_spacing):
         canvas.create_line(x, 0, x, height, fill=line_color, width=1, tags=tag)
@@ -227,42 +269,34 @@ def draw_grid_lines(canvas, width, height, line_color, tag="grid", x_off=0, y_of
 
 
 def stack_grid(canvas, tag="grid"):
-    """Sits the grid just above the widget's own fill and under everything else on the canvas.
-
-    Every CTk _draw ends by lowering inner_parts to the bottom of the canvas, so a correct
-    stamp gets buried by the next repaint and the widget reads as a blank plate. Nothing
-    redraws a frame's canvas again on a pure repaint, so this runs even when the geometry
-    key is unchanged: restacking is cheap, rebuilding every line is not.
-
-    The grid is parked above inner_parts rather than at the top, because the top holds
-    whatever the control draws itself: a CTkOptionMenu's dropdown_arrow, a CTkSwitch's
-    checkmark, the text item GridLabel draws. Lifting the grid over those is what put the
-    arrows under the grid. Note Tk's argument order is `tag raise <to raise> <aboveThis>`."""
-    if not isinstance(canvas, tk.Canvas) or not canvas.find_withtag(tag):
+    if not isinstance(canvas, tk.Canvas):
         return
-    canvas.tag_lower(tag)
-    if canvas.find_withtag("inner_parts"):
-        canvas.tag_raise(tag, "inner_parts")
-    for fg_tag in ("grid_text", "face", "image"):
-        if canvas.find_withtag(fg_tag):
-            canvas.tag_raise(fg_tag)
+    try:
+        if not canvas.find_withtag(tag):
+            return
+        canvas.tag_lower(tag)
+        if canvas.find_withtag("inner_parts"):
+            canvas.tag_raise(tag, "inner_parts")
+        for fg_tag in ("grid_text", "face", "image"):
+            if canvas.find_withtag(fg_tag):
+                canvas.tag_raise(fg_tag)
+    except tk.TclError:
+        return
 
 
 def draw_grid_on_canvas(canvas, width, height, mode):
-    """Draw a 10px grid pattern on a tk.Canvas. mode is 'dark' or 'light'."""
     bg_color, line_color = GRID_COLORS["light" if mode == "light" else "dark"]
     canvas.configure(bg=bg_color)
     canvas.delete("all")
-    draw_grid_lines(canvas, width, height, line_color)
+    if width > 1 and height > 1:
+        photo = _make_grid_photo(width, height, bg_color, line_color)
+        canvas._sf_grid_photo = photo
+        canvas.create_image(0, 0, anchor="nw", image=photo, tags="grid")
     canvas.tk.call('lower', canvas._w)
 
 
 class GridLabel(ctk.CTkLabel):
-    """CTkLabel renders its text into a child tk/CTk window, and Tk has no alpha, so that
-    window paints an opaque rectangle that cuts a hole in the grid backdrop and reads as a
-    little plate behind the label. Draw the text on the widget's own canvas instead, and
-    keep the widget sized to what it drew so it still shrink-wraps."""
-
+    
     _grid_fixed_width = None
 
     def __init__(self, *args, **kwargs):
@@ -277,7 +311,6 @@ class GridLabel(ctk.CTkLabel):
             self._pull_var()
 
     def _pull_var(self):
-        """Text is drawn on the canvas, so a textvariable has to be read in by hand."""
         value = self._grid_var.get()
         if value != self._text:
             self._text = value
@@ -289,10 +322,14 @@ class GridLabel(ctk.CTkLabel):
     def _hide_inner_labels(self):
         for attr in ("_label", "_image_label"):
             child = getattr(self, attr, None)
-            if child is not None:
+            if child is None:
+                continue
+            try:
                 child.grid_forget()
-                child.place_forget()
                 child.pack_forget()
+                child.place(x=-2, y=-2, width=1, height=1)
+            except Exception:
+                pass
 
     def _resize_to(self, w, h):
         pad = self._apply_widget_scaling(4)
@@ -305,7 +342,6 @@ class GridLabel(ctk.CTkLabel):
         super().configure(require_redraw=False, width=dw, height=dh)
 
     def _create_grid(self):
-        super()._create_grid()
         self._hide_inner_labels()
 
     def _draw(self, no_color_updates=False):
@@ -314,14 +350,17 @@ class GridLabel(ctk.CTkLabel):
         pad = self._apply_widget_scaling(4)
         anchor = "nw" if self._anchor == "center" else self._anchor
         centred = anchor in ("n", "center")
+        v_centred = "n" not in anchor and "s" not in anchor
         x = self.winfo_width() / 2 if centred else pad
+        y = self.winfo_height() / 2 if v_centred else pad
         key = (self._text, str(self._font), self._wraplength,
                self._apply_appearance_mode(self._text_color),
-               anchor, x,
+               anchor, x, y,
                ctk.get_appearance_mode().lower(),
                self._get_widget_scaling())
         if getattr(self, "_grid_draw_key", None) == key \
                 and getattr(self, "_grid_image", None) is self._image:
+            stack_grid(self._canvas)
             return
         self._grid_draw_key = key
         self._grid_image = self._image
@@ -329,7 +368,7 @@ class GridLabel(ctk.CTkLabel):
         item = None
         if self._text:
             item = self._canvas.create_text(
-                x, pad, text=self._text, anchor=anchor,
+                x, y, text=self._text, anchor=anchor,
                 font=self._apply_font_scaling(self._font),
                 fill=self._apply_appearance_mode(self._text_color),
                 width=self._apply_widget_scaling(self._wraplength),
@@ -341,15 +380,17 @@ class GridLabel(ctk.CTkLabel):
                 picture = self._grid_photo
             else:
                 picture = self._image
-            item = self._canvas.create_image(x, pad, image=picture, anchor=anchor,
+            item = self._canvas.create_image(x, y, image=picture, anchor=anchor,
                                              tags="grid_text")
 
         if item is None:
             self._resize_to(0, 0)
+            stack_grid(self._canvas)
             return
         x0, y0, x1, y1 = self._canvas.bbox(item)
         if x1 is not None:
             self._resize_to(x1 - x0, y1 - y0)
+        stack_grid(self._canvas)
 
     def configure(self, require_redraw=False, **kwargs):
         if "width" in kwargs:
@@ -368,26 +409,13 @@ class GridLabel(ctk.CTkLabel):
         super().configure(require_redraw=require_redraw, **kwargs)
 
 
-def stamp_grid_backdrops(root, mode=None):
-    """Stamps the grid onto every widget that hides the window backdrop, so it reads as
-    continuous instead of being covered by the window colour. A widget whose fill is the
-    window colour hides the backdrop just as much as fg_color='transparent' does, and CTk
-    paints that fill opaquely, so both are stamped. Returns the widgets that were stamped
-    so callers can bind their resize."""
+def stamp_grid_backdrops(root, mode=None, origin=None):
     mode = mode or ctk.get_appearance_mode().lower()
     line_color = GRID_COLORS["light" if mode == "light" else "dark"][1]
-    bg_canvas = getattr(root, "_sf_bg_canvas", None)
-    if bg_canvas is not None and bg_canvas.winfo_exists():
-        root_x, root_y = bg_canvas.winfo_rootx(), bg_canvas.winfo_rooty()
-    else:
-        root_x, root_y = root.winfo_rootx(), root.winfo_rooty()
-
+    origin_widget = origin if origin is not None else root
     bg_fill = GRID_COLORS["light" if mode == "light" else "dark"][0]
 
     def hides_backdrop(widget):
-        """True when the widget paints opaquely over the window grid. CTk resolves
-        fg_color='transparent' to the window colour, and a widget handed that colour
-        outright (the option menus) hides the backdrop exactly the same way."""
         fill = widget.cget("fg_color")
         if isinstance(fill, (tuple, list)):
             fill = fill[0] if mode == "light" else fill[-1]
@@ -395,7 +423,18 @@ def stamp_grid_backdrops(root, mode=None):
 
     targets, stack = [], [root]
     while stack:
-        for child in stack.pop().winfo_children():
+        current = stack.pop()
+        children = current.winfo_children()
+        if current is root and root is not origin_widget and isinstance(root, ctk.CTkBaseClass):
+            if not getattr(root, "_sf_flat", False) and not isinstance(root, ctk.CTkScrollbar) and not getattr(root, "_sf_face", False):
+                bg_c = getattr(root, "_bg_canvas", None)
+                if bg_c is not None:
+                    targets.append((root, bg_c))
+                if hides_backdrop(root) or bg_c is not None:
+                    c = getattr(root, "_canvas", None)
+                    if c is not None:
+                        targets.append((root, c))
+        for child in children:
             if getattr(child, "_sf_flat", False):
                 continue
             stack.append(child)
@@ -416,13 +455,13 @@ def stamp_grid_backdrops(root, mode=None):
         w, h = canvas.winfo_width(), canvas.winfo_height()
         if w <= 1 or h <= 1:
             continue
+        _wrap_widget_draw_for_grid(widget)
         limit = None
         if canvas.find_withtag("inner_parts_left"):
             left, right = canvas.bbox("inner_parts_left"), canvas.bbox("inner_parts_right")
             if left and right:
                 limit = min(int(left[2]), int(right[0]))
-        x_off = canvas.winfo_rootx() - root_x
-        y_off = canvas.winfo_rooty() - root_y
+        x_off, y_off = _widget_offset_in(canvas, origin_widget)
         key = (w, h, limit, x_off, y_off, mode)
         if getattr(canvas, "_grid_stamp_key", None) == key:
             stack_grid(canvas)
@@ -435,51 +474,81 @@ def stamp_grid_backdrops(root, mode=None):
 
 
 def attach_grid_background(window):
-    """Attaches a themed 10px grid canvas that redraws on window resize. Returns the
-    redraw callable so a caller can force a repaint after a theme change, which fires
-    neither <Configure> nor <Map>."""
     canvas = tk.Canvas(window, bg=GRID_COLORS["dark"][0], highlightthickness=0, bd=0)
     canvas.place(x=0, y=0, relwidth=1, relheight=1)
     window._sf_bg_canvas = canvas
     last_grid = {"w": 0, "h": 0, "mode": None}
-    resize_id = [None]
+
+    def _is_inside_flat(w):
+        cur = w
+        while cur is not None and cur is not window:
+            if getattr(cur, "_sf_flat", False):
+                return True
+            cur = getattr(cur, "master", None)
+        return False
 
     def draw_bg(event=None):
         try:
             if not window.winfo_exists():
                 return
-            w = window.winfo_width()
-            h = window.winfo_height()
             mode = ctk.get_appearance_mode().lower()
-            if (w, h, mode) != (last_grid["w"], last_grid["h"], last_grid["mode"]):
-                last_grid.update(w=w, h=h, mode=mode)
-                draw_grid_on_canvas(canvas, w, h, mode)
-            for widget in stamp_grid_backdrops(window, mode):
-                if not getattr(widget, "_sf_resize_bound", False):
-                    widget._sf_resize_bound = True
-                    widget.bind("<Configure>", restack_and_redraw, add="+")
+            target = event.widget if event is not None else window
+            if target is window or target is canvas or event is None:
+                w = window.winfo_width()
+                h = window.winfo_height()
+                if w > 1 and h > 1 and (w, h, mode) != (last_grid["w"], last_grid["h"], last_grid["mode"]):
+                    last_grid.update(w=w, h=h, mode=mode)
+                    draw_grid_on_canvas(canvas, w, h, mode)
+                stamp_grid_backdrops(window, mode, origin=window)
+            else:
+                if not isinstance(target, ctk.CTkBaseClass):
+                    parent = getattr(target, "master", None)
+                    if isinstance(parent, ctk.CTkBaseClass):
+                        target = parent
+                if not _is_inside_flat(target):
+                    stamp_grid_backdrops(target, mode, origin=window)
         except Exception:
             pass
 
-    def restack_and_redraw(event=None):
-        """Runs after CTk's own <Configure> handler, which has just buried the grid under
-        the widget's fill. Restack it now instead of waiting out the redraw debounce, or the
-        widget shows as a blank plate for those 50ms."""
-        stack_grid(getattr(event.widget, "_canvas", event.widget))
-        queue_redraw()
-
-    def queue_redraw(event=None):
-        if resize_id[0] is not None:
-            try:
-                window.after_cancel(resize_id[0])
-            except Exception:
-                pass
-        try:
-            resize_id[0] = window.after(50, draw_bg)
-        except Exception:
-            pass
-
-    window.bind("<Configure>", draw_bg)
-    window.bind("<Map>", draw_bg)
-    window.after(120, draw_bg)
+    window.bind("<Configure>", draw_bg, add="+")
+    window.bind("<Map>", draw_bg, add="+")
     return draw_bg
+
+
+def attach_scrollable_grid_background(scroll_frame):
+    content_grid = tk.Canvas(scroll_frame, highlightthickness=0, bd=0)
+    content_grid.place(x=0, y=0, relwidth=1, relheight=1)
+    scroll_frame._sf_bg_canvas = content_grid
+    last_state = {"w": 0, "h": 0, "mode": None}
+
+    parent_canvas = getattr(scroll_frame, "_parent_canvas", None)
+    parent_frame = getattr(scroll_frame, "_parent_frame", None)
+
+    def redraw(event=None):
+        try:
+            if not scroll_frame.winfo_exists():
+                return
+            mode = ctk.get_appearance_mode().lower()
+            bg_color, _ = GRID_COLORS["light" if mode == "light" else "dark"]
+            if parent_canvas is not None and parent_canvas.winfo_exists():
+                parent_canvas.configure(bg=bg_color)
+            if parent_frame is not None and parent_frame.winfo_exists():
+                parent_frame.configure(fg_color=bg_color)
+            w = max(content_grid.winfo_width(), scroll_frame.winfo_width())
+            h = max(content_grid.winfo_height(), scroll_frame.winfo_height())
+            if parent_canvas is not None and parent_canvas.winfo_exists():
+                w = max(w, parent_canvas.winfo_width())
+                h = max(h, parent_canvas.winfo_height())
+            if w > 1 and h > 1 and (w, h, mode) != (last_state["w"], last_state["h"], last_state["mode"]):
+                last_state.update(w=w, h=h, mode=mode)
+                draw_grid_on_canvas(content_grid, w, h, mode)
+            stamp_grid_backdrops(scroll_frame, mode, origin=scroll_frame)
+        except Exception:
+            pass
+
+    scroll_frame.bind("<Configure>", redraw, add="+")
+    scroll_frame.bind("<Map>", redraw, add="+")
+    content_grid.bind("<Configure>", redraw, add="+")
+    if parent_canvas is not None:
+        parent_canvas.bind("<Configure>", redraw, add="+")
+    return redraw

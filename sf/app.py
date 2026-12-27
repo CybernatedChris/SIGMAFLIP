@@ -15,22 +15,51 @@ import numpy as np
 import cv2
 import pygame
 import tkinter as tk
-from tkinter import messagebox, filedialog
+from tkinter import messagebox, filedialog, font as tkfont
+from urllib.parse import unquote, urlparse
 import customtkinter as ctk
-from PIL import Image, ImageTk, ImageEnhance
+from PIL import Image, ImageTk, ImageEnhance, ImageGrab
 Image.MAX_IMAGE_PIXELS = 100_000_000
 
 from sf.config import (
-    IS_WINDOWS, IS_MAC, IS_LINUX, MAIN_COLOR, SUB_COLOR,
+    IS_WINDOWS, IS_MAC, IS_LINUX, MAIN_COLOR, SUB_COLOR, GRID_COLORS,
     MAX_FRAMES, SPEED_FPS, load_custom_font, WARNING_DURATION,
-    attach_grid_background, nine_slice, GridLabel, symbol_font
+    attach_grid_background, nine_slice, GridLabel, symbol_font,
+    _make_grid_photo
 )
 from sf.about import show_about_dialog
 from sf.dither import (apply_ordered_dither, apply_error_diffusion,
                         apply_dot_diffusion, apply_riemersma, apply_woodcut, warmup)
 
+try:
+    from tkinterdnd2 import DND_FILES, COPY as DND_COPY
+except Exception:
+    DND_FILES = "DND_Files"
+    DND_COPY = "copy"
+
 if IS_WINDOWS:
     import ctypes
+
+
+def force_label_paint(label):
+    if not IS_WINDOWS:
+        return
+    try:
+        hwnd = label.winfo_id()
+        ctypes.windll.user32.InvalidateRect(hwnd, None, True)
+        ctypes.windll.user32.UpdateWindow(hwnd)
+    except Exception:
+        pass
+
+
+def watch_label_paint(label):
+    if getattr(label, "_sf_paint_watch", False):
+        return
+    label._sf_paint_watch = True
+    label.bind("<Map>", lambda e: force_label_paint(label), add="+")
+    label.bind("<Configure>", lambda e: force_label_paint(label), add="+")
+    force_label_paint(label)
+
 
 def _open_in_file_manager(path):
     if not os.path.isdir(path):
@@ -58,25 +87,27 @@ ctk.set_default_color_theme("blue")
 STILL_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
 VIDEO_EXTS = (".mp4", ".avi", ".mov", ".mkv", ".gif")
 
+_THUMB_QUEUED = object()
+_GRID_COLS = 3
+_GRID_CELL_W, _GRID_CELL_H = 118, 125
+_GRID_PAD = 8
+_GRID_PITCH_X = _GRID_CELL_W + 2 * _GRID_PAD
+_GRID_PITCH_Y = _GRID_CELL_H + 2 * _GRID_PAD
+_GRID_CHUNK_ROWS = 170
+_GRID_OVERSCAN_ROWS = 2
+_GRID_VIEW_WIDTH = 420
+_GRID_VIEW_FALLBACK_HEIGHT = 430
+_THUMB_W, _THUMB_H = 96, 72
+
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _PREVIEW_MAX_W = 640
+_SCANNED_FRAME_CACHE_MAX = 16
 _FAST_FORWARD_MAX = 200
 _REWIND_TOLERANCE = 2
 
 
 class FFmpegVideoCapture:
-    """Frame source that decodes through the system FFmpeg instead of OpenCV's bundled build.
-
-    OpenCV's Linux wheels ship no software AV1 decoder, so cv2.VideoCapture opens such a
-    file, reports a frame count, then fails every read(). FFmpeg is already a hard
-    dependency here (export and audio) and is kept current by the OS, so decoding through
-    it keeps preview working for every codec the system supports.
-
-    Mimics the sliver of the cv2.VideoCapture API the app uses: get/set on
-    CAP_PROP_POS_FRAMES, CAP_PROP_FPS, CAP_PROP_FRAME_COUNT, read() returning a BGR array,
-    and release(). Sequential reads stream from one long-lived process; any seek restarts
-    FFmpeg at that frame."""
 
     def __init__(self, path):
         self.path = os.path.abspath(path)
@@ -118,11 +149,6 @@ class FFmpegVideoCapture:
         return fps, frame_count, width, height
 
     def _preview_dims(self):
-        """Source dims capped at _PREVIEW_MAX_W, aspect kept, even for the encoder.
-
-        Computed here rather than left to ffmpeg's scale expressions so the output
-        size is known in Python: read() must know exactly how many raw bytes a frame
-        is, and a mismatch would desync the pipe."""
         if self.w <= 0 or self.h <= 0 or self.w <= _PREVIEW_MAX_W:
             return self.w, self.h
         out_w = _PREVIEW_MAX_W - (_PREVIEW_MAX_W % 2)
@@ -171,13 +197,6 @@ class FFmpegVideoCapture:
         return 0.0
 
     def _read_exact(self, num_bytes):
-        """Pull exactly one frame's worth of bytes off the pipe.
-
-        A frame boundary is only valid if every byte of the frame is consumed, so this
-        loops until `num_bytes` are assembled and returns None on EOF. BufferedReader
-        normally delivers a full read in one go; assembling here keeps the boundary
-        correct even if the stream ever hands back a partial chunk, and it is what lets
-        read() distinguish a real end-of-stream from a truncated frame."""
         chunks = []
         remaining = num_bytes
         while remaining > 0:
@@ -202,13 +221,25 @@ class FFmpegVideoCapture:
         return True
 
     def _discard(self, count):
-        """Drop `count` frames off the live pipe without restarting FFmpeg."""
         frame_bytes = self.out_w * self.out_h * 3
         for _ in range(count):
             if self._read_exact(frame_bytes) is None:
                 self._kill()
                 return
             self._next += 1
+
+    def grab(self):
+        if not self.isOpened():
+            return False
+        if self._proc is None:
+            self._spawn()
+            if self._proc is None:
+                return False
+        if self._read_exact(self.out_w * self.out_h * 3) is None:
+            self._kill()
+            return False
+        self._next += 1
+        return True
 
     def read(self):
         if not self.isOpened():
@@ -235,6 +266,7 @@ def _user_config_dir():
     if IS_MAC:
         return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "SIGMAFLIP")
     return os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config", "SIGMAFLIP")
+
 
 DSI_JPEG_KEY = bytes.fromhex("70885206DFE5016D45EAC52333D6446F")
 
@@ -372,22 +404,22 @@ def build_dsi_exif_mod(time_str: str, thumb_jpeg: bytes) -> bytes:
 def encode_sign_frame_mod(pil_img: Image.Image, time_str: str, target_path: str, quality: int = 95) -> bool:
     MAX_FILE_SIZE = 140000
     try:
+        rgb_img = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
         thumb_buf = io.BytesIO()
-        pil_img.resize((160, 120), Image.Resampling.BOX).convert("RGB").save(
+        rgb_img.resize((160, 120), Image.Resampling.BOX).save(
             thumb_buf, format="JPEG", quality=70, subsampling=2)
         app1 = b"\xFF\xE1" + build_dsi_exif_mod(time_str, thumb_buf.getvalue())
 
-        signed_data = None
-        curr_q = quality
-        for _ in range(5):
+        curr_q = max(1, min(100, int(quality)))
+        while True:
             main_buf = io.BytesIO()
-            pil_img.convert("RGB").save(
+            rgb_img.save(
                 main_buf, format="JPEG", quality=curr_q, subsampling=0, optimize=False)
             body = main_buf.getvalue()[2:]
             signed_data = sign_jpeg_dsi_mod(b"\xFF\xD8" + app1 + body)
-            if len(signed_data) <= MAX_FILE_SIZE:
+            if len(signed_data) <= MAX_FILE_SIZE or curr_q <= 10:
                 break
-            curr_q -= 10
+            curr_q = max(10, curr_q - 10)
 
         with open(target_path, "wb") as f:
             f.write(signed_data)
@@ -402,7 +434,7 @@ _WATERMARK_CACHE = {}
 _CACHE_LOCK = threading.Lock()
 
 
-def _get_rendered_watermark(wm_path, target_w, scale_pct=40):
+def _get_rendered_watermark(wm_path, target_w, scale_pct=50):
     if not wm_path or not os.path.isfile(wm_path):
         return None
     key = (wm_path, target_w, int(scale_pct))
@@ -415,7 +447,7 @@ def _get_rendered_watermark(wm_path, target_w, scale_pct=40):
             wm = raw.convert("RGBA")
         wm_w = max(16, int(target_w * (scale_pct / 100.0)))
         wm_h = max(1, int(wm.height * (wm_w / wm.width)))
-        wm = wm.resize((wm_w, wm_h), Image.Resampling.BILINEAR)
+        wm = wm.resize((wm_w, wm_h), Image.Resampling.LANCZOS)
         with _CACHE_LOCK:
             if len(_WATERMARK_CACHE) > 64:
                 _WATERMARK_CACHE.clear()
@@ -423,6 +455,19 @@ def _get_rendered_watermark(wm_path, target_w, scale_pct=40):
         return wm
     except Exception:
         return None
+
+
+def _paste_watermark(frame, wm, width, height, pos):
+    margin = max(8, int(width * 0.02))
+    x_right = max(0, width - wm.width - margin)
+    y_bottom = max(0, height - wm.height - margin)
+    positions = {
+        "topleft": (margin, margin),
+        "topright": (x_right, margin),
+        "bottomleft": (margin, y_bottom),
+        "bottomright": (x_right, y_bottom),
+    }
+    frame.paste(wm, positions.get(pos, positions["bottomright"]), wm)
 
 
 def _load_custom_background_mod(path, size, resample):
@@ -462,26 +507,77 @@ def purge_orphaned_export_dirs(max_age_hours=24):
         pass
 
 
-def _apply_advanced_filters_mod(img, advanced_settings, exporting, playing):
-    img = img.convert("RGBA")
-    alpha = img.getchannel("A")
-    rgb_img = img.convert("RGB")
+TONE_SPLIT = 110
+LAYER_COLORS = {
+    "black": (0, 0, 0),
+    "red": (251, 0, 48),
+    "blue": (48, 0, 251),
+}
+
+FLIPNOTE_SIZE = (256, 192)
+LAYER_JPEG_COLORS = {"black": (0, 0, 0), "red": (57, 0, 0), "blue": (1, 5, 91)}
+
+
+def _upscale_for_flipnote(frame, target_size):
+    w, h = frame.size
+    target_w, target_h = target_size
+    if (target_w, target_h) != (w * 5 // 2, h * 5 // 2) or w * 5 % 2 or h * 5 % 2:
+        return frame.resize(target_size, Image.Resampling.NEAREST)
+    cols = [2 if i % 2 == 0 else 3 for i in range(w)]
+    rows = [2 if i % 2 == 0 else 3 for i in range(h)]
+    arr = np.repeat(np.asarray(frame), rows, axis=0)
+    return Image.fromarray(np.repeat(arr, cols, axis=1))
+
+
+def _sample_flipnote_photo(frame, target_size):
+    w, h = frame.size
+    target_w, target_h = target_size
+    if (target_w, target_h) != (w * 2 // 5, h * 2 // 5) or w * 2 % 5 or h * 2 % 5:
+        return None
+    arr = np.asarray(frame)
+    xs = [(5 * x) // 2 for x in range(target_w)]
+    ys = [(5 * y) // 2 for y in range(target_h)]
+    return Image.fromarray(arr[np.ix_(ys, xs)])
+
+
+def _invert_bw_frame(bw_img):
+    return Image.fromarray(255 - np.asarray(bw_img.convert("L")), mode="L")
+
+
+def _apply_advanced_filters_mod(img, advanced_settings, exporting, playing, layer_filter=None):
+    has_alpha = (img.mode == "RGBA")
+    if has_alpha:
+        alpha = img.getchannel("A")
+        rgb_img = img.convert("RGB")
+    elif img.mode == "RGB":
+        alpha = None
+        rgb_img = img
+    else:
+        alpha = None
+        rgb_img = img.convert("RGB")
+
+    brightness_val = advanced_settings.get("brightness", 1.0)
+    if brightness_val != 1.0:
+        rgb_img = ImageEnhance.Brightness(rgb_img).enhance(brightness_val)
 
     contrast_val = advanced_settings.get("contrast", 1.0)
-    perf_skip = advanced_settings.get("performance_mode", False) and playing
-    if contrast_val != 1.0 and not perf_skip:
+    if contrast_val != 1.0:
         enhancer = ImageEnhance.Contrast(rgb_img)
         rgb_img = enhancer.enhance(contrast_val)
 
     if advanced_settings.get("black_and_white", False):
+        orig_size = rgb_img.size
         gray_img = rgb_img.convert("L")
+        if orig_size != FLIPNOTE_SIZE:
+            gray_img = gray_img.resize(FLIPNOTE_SIZE, Image.Resampling.LANCZOS)
         dither = advanced_settings.get("dither_mode", "None")
+        invert_bw = advanced_settings.get("invert_bw", False)
 
         if dither == "Floyd-Steinberg":
             bw_img = gray_img.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
         elif dither in ("Bayer 2x2", "Bayer 3x3", "Bayer 4x4", "Bayer 8x8",
-                        "Blue Noise 64x64",
-                        "Halftone", "Flipnote Memory Saver (Experimental)"):
+                        "Blue Noise 64x64", "Flipnote Memory Saver",
+                        "Halftone"):
             bw_img = apply_ordered_dither(gray_img, dither)
         elif dither in ("Atkinson", "Jarvis-Judice-Ninke",
                         "Sierra 3-Row", "Sierra Lite",
@@ -496,35 +592,71 @@ def _apply_advanced_filters_mod(img, advanced_settings, exporting, playing):
         else:
             bw_img = gray_img.point(lambda x: 255 if x > 127 else 0, mode="1")
 
-        if advanced_settings.get("invert_bw", False):
-            bw_img = bw_img.convert("L").point(lambda x: 255 - x)
-        rgb_img = bw_img.convert("RGB")
+        if invert_bw:
+            bw_img = _invert_bw_frame(bw_img)
 
-    rgb_img.putalpha(alpha)
+        if advanced_settings.get("highlight_layer_separation", False):
+            bw_l = bw_img.convert("L")
+            ink = np.array(bw_l) < 128
+            tone = np.array(gray_img)
+            dark = tone > 255 - TONE_SPLIT if invert_bw else tone < TONE_SPLIT
+            m1, m2 = ink & dark, ink & ~dark
+            if advanced_settings.get("swap_layers", False):
+                m1, m2 = m2, m1
+            colors = LAYER_JPEG_COLORS if exporting else LAYER_COLORS
+            col1 = colors.get(advanced_settings.get("layer1_color", "black"), colors["black"])
+            col2 = colors.get(advanced_settings.get("layer2_color", "red"), colors["red"])
+            if layer_filter == "both":
+                out1 = np.full(ink.shape + (3,), (255, 255, 255), dtype=np.uint8)
+                out2 = np.full(ink.shape + (3,), (255, 255, 255), dtype=np.uint8)
+                out1[m1] = col1
+                out2[m2] = col2
+                img1, img2 = Image.fromarray(out1), Image.fromarray(out2)
+                if orig_size != FLIPNOTE_SIZE:
+                    img1 = img1.resize(orig_size, Image.Resampling.NEAREST)
+                    img2 = img2.resize(orig_size, Image.Resampling.NEAREST)
+                if alpha is not None:
+                    img1.putalpha(alpha)
+                    img2.putalpha(alpha)
+                return img1, img2
+            out = np.full(ink.shape + (3,), (255, 255, 255), dtype=np.uint8)
+            if layer_filter == 1:
+                out[m1] = col1
+            elif layer_filter == 2:
+                out[m2] = col2
+            else:
+                out[m1] = col1
+                out[m2] = col2
+            rgb_img = Image.fromarray(out)
+        else:
+            rgb_img = bw_img.convert("RGB")
+
+        if orig_size != FLIPNOTE_SIZE:
+            rgb_img = rgb_img.resize(orig_size, Image.Resampling.NEAREST)
+
+    if alpha is not None:
+        rgb_img.putalpha(alpha)
     return rgb_img
 
 
 def _apply_scaling_filter_mod(img, target_w, target_h, bg_type, scale_mode, grid_dims,
                               advanced_settings, bg_image_path, exporting, playing,
-                              watermark_default_path="", allow_watermark=True):
+                              watermark_default_path="", allow_watermark=True, layer_filter=None):
     orig_w, orig_h = img.size
     pixel_precision = advanced_settings.get("pixel_precision", False)
-    perf_mode = advanced_settings.get("performance_mode", False) and playing
 
-    if not pixel_precision and not exporting:
-        if perf_mode:
-            render_w, render_h = 160, 120
-        else:
-            render_w, render_h = 320, 240
+    binary = advanced_settings.get("black_and_white", False)
+    if binary:
+        render_w, render_h = FLIPNOTE_SIZE
+    elif not pixel_precision and not exporting:
+        render_w, render_h = 320, 240
     else:
         render_w, render_h = target_w, target_h
 
-    if exporting:
-        scale_resample = (Image.Resampling.BILINEAR
-                          if advanced_settings.get("performance_mode", False)
-                          else Image.Resampling.LANCZOS)
-    elif perf_mode:
-        scale_resample = Image.Resampling.NEAREST
+    if binary:
+        scale_resample = Image.Resampling.LANCZOS
+    elif exporting:
+        scale_resample = Image.Resampling.LANCZOS
     else:
         scale_resample = Image.Resampling.BOX
 
@@ -539,7 +671,15 @@ def _apply_scaling_filter_mod(img, target_w, target_h, bg_type, scale_mode, grid
     src_img = img.convert("RGBA") if use_mask else img.convert("RGB")
     cols, rows = grid_dims
 
-    if scale_mode in ("Tiles", "Tiles Stretched"):
+    flipnote_sample = None
+    if binary and scale_mode not in ("Tiles", "Tiles Stretched"):
+        flipnote_sample = _sample_flipnote_photo(src_img, (render_w, render_h))
+
+    if flipnote_sample is not None:
+        bg.paste(flipnote_sample, (0, 0), mask=flipnote_sample if use_mask else None)
+        bg_final = bg
+    elif scale_mode in ("Tiles", "Tiles Stretched"):
+        cols, rows = min(cols, render_w), min(rows, render_h)
         tile_w = render_w // cols
         tile_h = render_h // rows
 
@@ -587,31 +727,74 @@ def _apply_scaling_filter_mod(img, target_w, target_h, bg_type, scale_mode, grid
         wm_path = advanced_settings.get("watermark_path") or watermark_default_path
         wm = _get_rendered_watermark(
             wm_path, render_w,
-            advanced_settings.get("watermark_scale", 40))
+            advanced_settings.get("watermark_scale", 50))
         if wm is not None:
-            margin = max(8, int(render_w * 0.02))
-            pos = advanced_settings.get("watermark_position", "bottomright")
-            positions = {
-                "topleft": (margin, margin),
-                "topright": (render_w - wm.width - margin, margin),
-                "bottomleft": (margin, render_h - wm.height - margin),
-                "bottomright": (render_w - wm.width - margin, render_h - wm.height - margin),
-            }
-            bg_final.paste(wm, positions.get(pos, positions["bottomright"]), wm)
+            _paste_watermark(bg_final, wm, render_w, render_h,
+                             advanced_settings.get("watermark_position", "bottomright"))
 
-    filtered = _apply_advanced_filters_mod(bg_final, advanced_settings, exporting, playing)
+    filtered = _apply_advanced_filters_mod(bg_final, advanced_settings, exporting, playing, layer_filter=layer_filter)
 
-    if render_w != target_w or render_h != target_h:
-        filtered = filtered.resize((target_w, target_h), scale_resample)
+    def resize_output(frame):
+        if frame.size == (target_w, target_h):
+            return frame
+        if binary and exporting:
+            return _upscale_for_flipnote(frame, (target_w, target_h))
+        return frame.resize((target_w, target_h),
+                            Image.Resampling.NEAREST if binary else scale_resample)
 
-    return filtered
+    if layer_filter == "both":
+        return tuple(resize_output(frame) for frame in filtered)
+    return resize_output(filtered)
+
+
+class _ExportCancelled(Exception):
+    pass
+
+
+def _shift_contiguous_block(items, start, end, direction):
+    if direction < 0:
+        if start <= 0:
+            return None
+        block = items[start:end + 1]
+        items[start - 1:end + 1] = block + [items[start - 1]]
+        return start - 1, end - 1
+    if end >= len(items) - 1:
+        return None
+    block = items[start:end + 1]
+    items[start:end + 2] = [items[end + 1]] + block
+    return start + 1, end + 1
 
 
 def _process_and_sign_job(job):
-    src_path, dst_path, time_str, params = job
+    quality = job[-1]["advanced_settings"].get("jpg_quality", 95) if isinstance(job[-1], dict) else 95
+    if len(job) == 6:
+        src_path, dst_l1, time_l1, dst_l2, time_l2, params = job
+        try:
+            with Image.open(src_path) as raw:
+                src_img = raw.convert("RGBA") if raw.mode in ("RGBA", "LA", "P") else raw.convert("RGB")
+            img1, img2 = _apply_scaling_filter_mod(
+                src_img, 640, 480,
+                params["bg_type"], params["scale_mode"], params["grid_dims"],
+                params["advanced_settings"], params["bg_image_path"],
+                True, False,
+                params.get("watermark_default_path", ""),
+                params.get("allow_watermark", True),
+                layer_filter="both",
+            )
+            img1.info.clear()
+            img2.info.clear()
+            ok1 = encode_sign_frame_mod(img1, time_l1, dst_l1, quality=quality)
+            ok2 = encode_sign_frame_mod(img2, time_l2, dst_l2, quality=quality)
+            return int(bool(ok1)) + int(bool(ok2))
+        except Exception as e:
+            print(f"[SIGMAFLIP] Frame processing failed for {os.path.basename(src_path)}: {e}")
+            return 0
+
+    src_path, dst_path, time_str, params, layer_filter = job
+    quality = params["advanced_settings"].get("jpg_quality", 95)
     try:
         with Image.open(src_path) as raw:
-            src_img = raw.convert("RGBA")
+            src_img = raw.convert("RGBA") if raw.mode in ("RGBA", "LA", "P") else raw.convert("RGB")
         processed = _apply_scaling_filter_mod(
             src_img, 640, 480,
             params["bg_type"], params["scale_mode"], params["grid_dims"],
@@ -619,19 +802,25 @@ def _process_and_sign_job(job):
             True, False,
             params.get("watermark_default_path", ""),
             params.get("allow_watermark", True),
+            layer_filter=layer_filter,
         )
         processed.info.clear()
-        return encode_sign_frame_mod(processed, time_str, dst_path)
+        return 1 if encode_sign_frame_mod(processed, time_str, dst_path, quality=quality) else 0
     except Exception as e:
         print(f"[SIGMAFLIP] Frame processing failed for {os.path.basename(src_path)}: {e}")
-        return False
+        return 0
 
 
 class SIGMAFLIP:
+    WINDOW_W, WINDOW_H = 500, 620
+    GRID_COLS = 3
+    GRID_TILE_W, GRID_TILE_H = 118, 125
+    GRID_CELL_W, GRID_CELL_H = 134, 141
+
     def __init__(self, root):
         self.root = root
         self.root.title("SIGMAFLIP")
-        self.root.geometry("500x620")
+        self.root.geometry(f"{self.WINDOW_W}x{self.WINDOW_H}")
         self.root.resizable(False, False)
 
         self._theme_bg = ("#f3f4f6", "#151515")
@@ -706,6 +895,8 @@ class SIGMAFLIP:
 
         self._is_scrubbing = False
         self._was_playing_before_scrub = False
+        self._scrub_render_id = None
+        self._scanned_frame_cache = {}
 
         self.speed = 6
         self.playing = False
@@ -715,15 +906,45 @@ class SIGMAFLIP:
         self.speed_tk_imgs = {}
 
         self._exporting = False
+        self._export_cancel = False
 
         self.current_singular_view = "preview"
+        self.grid_window = None
+        self.grid_scroll_frame = None
+        self.grid_controls_row = None
         self._thumbnail_tk_images = []
+        self._thumb_cache = {}
+        self._thumb_photo_cache = {}
+        self._thumb_pool = []
+        self._thumb_chunks = {}
+        self._thumb_pending = {}
+        self._thumb_workers = []
+        self._thumb_queue = queue.Queue()
+        self._thumb_job_queue = queue.Queue()
+        self._thumb_placeholder_cache = {}
+        self._thumb_generation = 0
+        self._thumb_geometry_key = None
+        self._thumb_refresh_id = None
+        self._thumb_poll_id = None
+        self._thumb_rendered = 0
+        self._thumb_max_workers = 2
+        self._thumb_update_id = None
         self._tooltip_win = None
+        self._tooltip_lbl = None
+        self._tooltip_font = None
+        self._last_focus_out_at = 0.0
         self._rearrange_mode = False
         self._rearrange_grab = False
+        self._rearrange_key_down = False
+        self.grid_selection = set()
+        self._undo_stack = []
+        self._redo_stack = []
+        self._grid_multiselect = False
 
         config_dir = _user_config_dir()
         os.makedirs(config_dir, exist_ok=True)
+        self._paste_temp_dir = None
+        self._paste_counter = 0
         self.config_filepath = os.path.join(config_dir, ".sigmaflip_config.json")
         self._legacy_config_filepath = os.path.join(
             os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
@@ -736,6 +957,7 @@ class SIGMAFLIP:
         self.export_mode_var = ctk.StringVar(value="Video Frames")
 
         self.audio_enabled = True
+        self.sfx_muted = False
         self.continuous_export = False
         self.bg_type = "black"
         self.export_structure = "dcim"
@@ -744,15 +966,22 @@ class SIGMAFLIP:
         self.advanced_settings = {
             "pixel_precision": False,
             "black_and_white": False,
+            "invert_bw": False,
+            "highlight_layer_separation": False,
+            "layer1_color": "black",
+            "layer2_color": "red",
+            "swap_layers": False,
+            "brightness": 1.0,
             "contrast": 1.0,
             "dither_mode": "None",
             "jpg_quality": 95,
             "album_capacity": 100,
             "pit_dir": "",
+            "pit_auto_delete": True,
             "watermark_enabled": False,
             "watermark_position": "bottomright",
             "watermark_path": "",
-            "watermark_scale": 40
+            "watermark_scale": 50
         }
 
         self.sfx_cache = {}
@@ -772,6 +1001,7 @@ class SIGMAFLIP:
         self.build_ui()
         self.load_user_settings()
         self.redraw_grid()
+        self._enable_drag_and_drop()
 
         self.root.after(1000, lambda: threading.Thread(target=warmup, daemon=True).start())
 
@@ -780,11 +1010,9 @@ class SIGMAFLIP:
         self.root.after(80, self._ui_pump)
 
     def _ui_call(self, fn):
-        """Schedule a callable to run on the main (Tk) thread. Thread-safe."""
         self._ui_queue.put(fn)
 
     def _ui_pump(self):
-        """Drains the main-thread dispatch queue. Runs callbacks on the Tk thread."""
         try:
             while True:
                 fn = self._ui_queue.get_nowait()
@@ -854,6 +1082,8 @@ class SIGMAFLIP:
                     pass
 
     def play_sound(self, filename):
+        if self.sfx_muted:
+            return
         if filename in self.sfx_cache:
             try:
                 now = time.perf_counter()
@@ -871,6 +1101,7 @@ class SIGMAFLIP:
     SPRITE_HOVER_LIFT = 0.18
 
     TEXT_FACE_TINT_DOWN = (11, 21, 35)
+    TEXT_FACE_DISABLED = (203, 213, 225)
 
     FACE_FILES = {"face": "buttonborder.png", "face_down": "buttonborderdown.png"}
 
@@ -891,8 +1122,6 @@ class SIGMAFLIP:
         return Image.open(p).convert("RGBA") if os.path.exists(p) else None
 
     def _sprite(self, fname, lift=None):
-        """An original button sprite at the row's scale. `lift` blends toward white, which
-        is how hover brightens."""
         p = os.path.join(self.img_path, fname)
         if not os.path.exists(p):
             return None
@@ -937,7 +1166,6 @@ class SIGMAFLIP:
 
     @staticmethod
     def _pad_sprite(img, w, h):
-        """Centre a sprite on a transparent canvas of the given size."""
         if img.width == w and img.height == h:
             return img
         canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -946,9 +1174,6 @@ class SIGMAFLIP:
 
     @classmethod
     def _normalize_sprite_states(cls, states):
-        """Pads every state of one icon to a single size. CTk grows a button to fit its
-        image, so if the pressed sprite is a pixel wider than the idle one the button
-        changes width on click; padding each state to the largest removes that."""
         sizes = [(img.width, img.height) for img in states.values() if img]
         if not sizes:
             return states
@@ -958,15 +1183,9 @@ class SIGMAFLIP:
                 for suf, img in states.items()}
 
     def _raw_bind(self, widget, sequence, func):
-        """CTkButton.bind() forwards to _canvas/_text_label/_image_label, but those are
-        siblings rather than a chain, and _image_label does not exist yet when a button is
-        created without an image. Bind the widget's own window so crossing events from
-        anything inside it are caught."""
         tk.Misc.bind(widget, sequence, func, add="+")
 
     def _swap_face_icon(self, btn, down):
-        """down=True shows the pressed sprite; otherwise hover shows the brightened one.
-        A disabled button keeps its muted sprite either way."""
         base = getattr(btn, "_sf_base", None)
         if not base:
             return
@@ -984,13 +1203,11 @@ class SIGMAFLIP:
         img = self.icons.get(key)
         if img is not None and btn.cget("image") is not img:
             btn.configure(image=img)
+        label = getattr(btn, "_image_label", None)
+        if label is not None:
+            watch_label_paint(label)
 
     def _set_icon(self, btn, base, state=None):
-        """The single place a button's sprite is assigned, so hover and press can restore
-        it. `base` is always the normal-state key; the disabled sprite is derived.
-        Every configure repaints the whole button, so a write is skipped when it would not
-        change anything: nav buttons were repainting three times per page move, even when
-        their state held, which is the flicker seen going to the next frame."""
         btn._sf_base = base
         if state is not None and btn.cget("state") != state:
             btn.configure(state=state)
@@ -1013,13 +1230,11 @@ class SIGMAFLIP:
         self._raw_bind(btn, "<Leave>", leave)
 
     def _init_icon_btn(self, btn, base, state=None):
-        """Give a freshly built sprite button its base key, press flash and hover."""
         self._set_icon(btn, base, state)
         self.add_press_feedback(btn)
         self.bind_hover_face(btn)
 
     def add_press_feedback(self, btn):
-        """Flashes matching _down variant for ~120ms, then runs the button's command."""
         orig_command = btn.cget("command")
 
         def flash_click(*args):
@@ -1043,7 +1258,6 @@ class SIGMAFLIP:
         btn.configure(command=flash_click)
 
     def _face_for_state(self, btn, state):
-        """Returns the cache key, face art and label colour for the button's state."""
         key = ("face_down" if state["down"]
                else "face_hover" if state["hover"] else "face")
         src = self._face_src.get(key) or self._face_src["face"]
@@ -1052,22 +1266,32 @@ class SIGMAFLIP:
         if state["down"]:
             fg = self._hex(self.TEXT_FACE_TINT_DOWN)
         elif btn._state == "disabled":
-            fg = btn._apply_appearance_mode(btn._text_color_disabled)
+            fg = self._hex(self.TEXT_FACE_DISABLED)
         else:
             fg = btn._apply_appearance_mode(btn._text_color)
         return key, src, fg
 
     @staticmethod
-    def _patch_text_label_bg(label):
-        """CTk resets _text_label's background and foreground on every redraw and on every
-        crossing event, and its <Enter>/<Leave> bindings were compiled at __init__, so
-        swapping the method afterwards changes nothing. Drop `bg`/`fg` from that label's
-        configure so only the caller decides its colours; otherwise the box over the text
-        comes back on hover."""
+    def _patch_text_label_bg(label, face_bg):
         original = label.configure
-        label.configure = lambda *a, **kw: original(
-            *a, **{k: v for k, v in kw.items() if k not in ("bg", "fg")})
-        return original
+
+        def configure(*a, **kw):
+            kw.pop("fg", None)
+            if "bg" in kw:
+                kw["bg"] = face_bg["color"] or kw["bg"]
+            result = original(*a, **kw)
+            if kw.get("bg"):
+                force_label_paint(label)
+            return result
+
+        label.configure = configure
+
+        def set_colors(bg, fg):
+            face_bg["color"] = bg
+            original(bg=bg, fg=fg)
+            force_label_paint(label)
+
+        return set_colors
 
     def _bind_face_events(self, btn, state, apply):
         def press(event=None):
@@ -1114,10 +1338,10 @@ class SIGMAFLIP:
         btn._sf_face = True
 
     def stamp_text_face(self, btn):
-        """Text buttons have no image slot, so the border art goes on their own canvas.
-        buttonborderdown is the pressed face; hover lifts the face toward white."""
         state = {"down": False, "hover": False, "moved": False}
-        set_label_bg = self._patch_text_label_bg(btn._text_label)
+        face_bg = {"color": None}
+        set_label_bg = self._patch_text_label_bg(btn._text_label, face_bg)
+        watch_label_paint(btn._text_label)
 
         def apply(event=None):
             c = getattr(btn, "_canvas", None)
@@ -1132,7 +1356,8 @@ class SIGMAFLIP:
             if photo is None:
                 photo = ImageTk.PhotoImage(nine_slice(src, (w, h)))
                 self._face_photos[pkey] = photo
-            set_label_bg(bg=self._face_fill(src), fg=fg)
+            face_bg["color"] = self._face_fill(src)
+            set_label_bg(bg=face_bg["color"], fg=fg)
             c.delete("face")
             c.create_image(0, 0, image=photo, anchor="nw", tags="face")
             if c.find_withtag("border_parts"):
@@ -1141,7 +1366,6 @@ class SIGMAFLIP:
         self._bind_face_events(btn, state, apply)
 
     def _set_window_icon(self, window, delay=True):
-        """Prefers the .ico over the .png for the taskbar icon."""
         ico_path = os.path.join(self.img_path, 'sigmoid.ico')
         png_path = os.path.join(self.img_path, 'sigmoid.png')
 
@@ -1180,6 +1404,11 @@ class SIGMAFLIP:
         self.options_menu.add_checkbutton(label="Enable Audio Preview",
                                           variable=self.audio_menu_var,
                                           command=self.toggle_audio_menu_item)
+
+        self.sfx_mute_var = tk.BooleanVar(value=self.sfx_muted)
+        self.options_menu.add_checkbutton(label="Mute All Sound Effects",
+                                          variable=self.sfx_mute_var,
+                                          command=self.toggle_sfx_mute_menu_item)
 
         self.options_menu.add_separator()
 
@@ -1248,6 +1477,11 @@ class SIGMAFLIP:
         self.audio_enabled = self.audio_menu_var.get()
         self.on_audio_toggle()
 
+    def toggle_sfx_mute_menu_item(self):
+        self.sfx_muted = self.sfx_mute_var.get()
+        if not self.sfx_muted:
+            self.play_sound('apply.mp3')
+
     def toggle_continuous_export_menu_item(self):
         self.continuous_export = self.continuous_export_var.get()
         self.play_sound('apply.mp3')
@@ -1307,8 +1541,9 @@ class SIGMAFLIP:
         pit = os.path.join(export_dir, "private", "ds", "app", "484E494A", "pit.bin")
         if not os.path.isfile(pit):
             return ""
-        if not self._prompt_pit_deletion(pit):
-            return ""
+        if not self.advanced_settings.get("pit_auto_delete", True):
+            if not self._prompt_pit_deletion(pit):
+                return ""
         try:
             os.unlink(pit)
         except Exception:
@@ -1317,10 +1552,8 @@ class SIGMAFLIP:
 
     def _validate_still_image(self, file_path):
         try:
-            if not file_path.lower().endswith(STILL_IMAGE_EXTS):
+            if not str(file_path).lower().endswith(STILL_IMAGE_EXTS):
                 raise ValueError("File format not supported in Still Images mode.")
-            with Image.open(file_path) as img:
-                img.verify()
             with Image.open(file_path) as img:
                 if getattr(img, 'n_frames', 1) > 1:
                     raise ValueError("Animated image isn't supported. Convert it to a video or GIF first, then use Video Frames mode instead.")
@@ -1329,6 +1562,7 @@ class SIGMAFLIP:
                     raise ValueError("Image has invalid dimensions.")
                 if width * height > 100_000_000:
                     raise ValueError("Image is too large to safely process (over 100 megapixels).")
+                img.verify()
             return True, ""
         except Exception as e:
             return False, str(e)
@@ -1392,6 +1626,7 @@ class SIGMAFLIP:
 
     def show_advanced_settings(self):
         if getattr(self, "_adv_win", None) is not None and self._adv_win.winfo_exists():
+            self._adv_win.deiconify()
             self._adv_win.lift()
             self._adv_win.focus_force()
             return
@@ -1446,7 +1681,23 @@ class SIGMAFLIP:
             adv_redraw = getattr(getattr(self, "_adv_win", None), "_adv_grid_redraw", None)
             if adv_redraw is not None:
                 adv_redraw()
-            if self.current_singular_view == "grid" and self.image_paths:
+            kb_refresh = getattr(getattr(self, "_keybind_win", None), "_sf_grid_refresh", None)
+            if kb_refresh is not None:
+                kb_refresh()
+            if self._grid_window_open() and self.image_paths:
+                grid_win = getattr(self, "grid_window", None)
+                if grid_win is not None:
+                    try:
+                        grid_win.configure(fg_color=self._theme_bg)
+                        self._grid_bg_redraw()
+                    except Exception:
+                        pass
+            self._thumb_cache.clear()
+            self._thumb_photo_cache.clear()
+            self._thumb_placeholder_cache.clear()
+            self._thumb_pending.clear()
+            self._thumb_generation += 1
+            if self._grid_window_open() and self.image_paths:
                 self.root.after(100, self.populate_thumbnail_grid)
         except Exception:
             pass
@@ -1454,6 +1705,12 @@ class SIGMAFLIP:
     def build_ui(self):
         self.redraw_grid = attach_grid_background(self.root)
         self.root.bind_all("<Key>", self.on_global_key)
+        self.root.bind_all("<KeyRelease>", self.on_global_key_release)
+        self.root.bind("<FocusIn>", self._on_window_focus, add="+")
+        if IS_LINUX:
+            self.root.bind("<FocusOut>", self._on_window_focus_out, add="+")
+            self.root.bind("<Unmap>", self._on_window_unmap, add="+")
+            self.root.bind_class("Menu", "<FocusOut>", self._on_window_focus_out, add="+")
 
         top_frame = ctk.CTkFrame(self.root, fg_color="transparent")
         top_frame.pack(fill="x", pady=5)
@@ -1468,48 +1725,22 @@ class SIGMAFLIP:
         )
         self.file_name_label.pack()
 
-        self.preview_frame = ctk.CTkFrame(self.preview_frame if hasattr(self, 'preview_frame') else self.root, width=320, height=240, fg_color="black", border_width=2, border_color=("#cbd5e1", "#E2E8F0"))
+        self.PREVIEW_DEFAULT = (256, 192)
+
+        self.preview_frame = ctk.CTkFrame(self.preview_frame if hasattr(self, 'preview_frame') else self.root, width=256, height=192, fg_color="black", corner_radius=0)
+        self.preview_frame._sf_flat = True
         self.preview_frame.pack(pady=5)
         self.preview_frame.pack_propagate(False)
 
         self.video_canvas = tk.Canvas(self.preview_frame, bg="black", highlightthickness=0)
         self.video_canvas.pack(fill="both", expand=True)
 
-        self.grid_scroll_frame = ctk.CTkScrollableFrame(
-            self.preview_frame, width=320, height=240, fg_color="black", corner_radius=0
-        )
-
         self.toggle_view_btn = ctk.CTkButton(
             self.root, text="Switch to Grid View", command=self.toggle_singular_view_mode,
-            width=150, height=32, font=self.font_tiny,
+            width=150, height=32, font=self.font_tiny, state="disabled",
             text_color=self.main_color_adaptive
         )
         self.stamp_text_face(self.toggle_view_btn)
-
-        self.grid_controls_row = ctk.CTkFrame(self.root, fg_color="transparent")
-        self.delete_frame_btn = ctk.CTkButton(
-            self.grid_controls_row, text="Delete Selected", command=self.delete_selected_frame,
-            width=132, height=32, font=self.font_tiny,
-            text_color=self.main_color_adaptive
-        )
-        self.delete_frame_btn.pack(side=tk.LEFT, padx=5)
-        self.stamp_text_face(self.delete_frame_btn)
-
-        self.move_left_btn = ctk.CTkButton(
-            self.grid_controls_row, text="Move Left", command=self.move_frame_left,
-            width=92, height=32, font=self.font_tiny,
-            text_color=self.main_color_adaptive
-        )
-        self.move_left_btn.pack(side=tk.LEFT, padx=5)
-        self.stamp_text_face(self.move_left_btn)
-
-        self.move_right_btn = ctk.CTkButton(
-            self.grid_controls_row, text="Move Right", command=self.move_frame_right,
-            width=92, height=32, font=self.font_tiny,
-            text_color=self.main_color_adaptive
-        )
-        self.move_right_btn.pack(side=tk.LEFT, padx=5)
-        self.stamp_text_face(self.move_right_btn)
 
         self.timeline_slider = ctk.CTkSlider(
             self.root, from_=0, to=100, number_of_steps=100,
@@ -1669,6 +1900,14 @@ class SIGMAFLIP:
         self.load_btn.pack(side=tk.LEFT, padx=3)
         self._init_icon_btn(self.load_btn, 'upload')
 
+        self.paste_btn = ctk.CTkButton(
+            self.ctrl_row, text="Paste", command=self.paste_from_clipboard,
+            width=100, height=36, font=self.font_medium, state="disabled",
+            text_color=self.main_color_adaptive,
+            corner_radius=8
+        )
+        self.stamp_text_face(self.paste_btn)
+
         self.play_btn = ctk.CTkButton(
             self.ctrl_row, text="", command=self.toggle_play,
             width=100, height=36, image=self.icons.get('play_disabled'), state="disabled",
@@ -1679,12 +1918,20 @@ class SIGMAFLIP:
 
         self.export_btn = ctk.CTkButton(
             self.ctrl_row, text="Export Frames", command=self.export_frames,
-            width=100, height=38, font=self.font_medium_bold, state="disabled",
+            width=140, height=38, font=self.font_medium_bold, state="disabled",
             text_color=self.main_color_adaptive,
             corner_radius=8
         )
         self.export_btn.pack(side=tk.LEFT, padx=3)
         self.stamp_text_face(self.export_btn)
+
+        self.cancel_btn = ctk.CTkButton(
+            self.root, text="Cancel Export", command=self._request_export_cancel,
+            width=118, height=38, font=self.font_medium_bold,
+            text_color=self.main_color_adaptive,
+            corner_radius=8
+        )
+        self.stamp_text_face(self.cancel_btn)
 
         self.progress_bar = ctk.CTkProgressBar(self.root, progress_color=self.highlight_color_adaptive, height=8)
         self.progress_bar.pack(fill="x", padx=45, pady=8)
@@ -1701,7 +1948,6 @@ class SIGMAFLIP:
             self.tile_x_label.pack_forget()
             self.tile_rows_entry.pack_forget()
             self._set_icon(self.tile_link_btn, 'lock')
-            self.tile_link_btn.configure(fg_color=self.highlight_color_adaptive)
             self.play_sound('lock.mp3')
         else:
             val = self.tile_cols_entry.get()
@@ -1710,7 +1956,6 @@ class SIGMAFLIP:
             self.tile_x_label.pack(side=tk.LEFT, padx=2, before=self.tile_link_btn)
             self.tile_rows_entry.pack(side=tk.LEFT, padx=5, before=self.tile_link_btn)
             self._set_icon(self.tile_link_btn, 'unlock')
-            self.tile_link_btn.configure(fg_color="transparent")
             self.play_sound('unlock.mp3')
         self.on_grid_entry_change()
 
@@ -1786,229 +2031,895 @@ class SIGMAFLIP:
 
     def toggle_singular_view_mode(self):
         self.play_sound('apply.mp3')
-        if self.current_singular_view == "preview":
-            self.switch_to_grid_view()
+        if self._grid_window_open():
+            self.switch_to_preview_view()
         else:
+            self.switch_to_grid_view()
+
+    def _update_grid_toggle_state(self):
+        enabled = (self.export_mode_var.get() == "Still Images"
+                   and len(self.image_paths) > 1)
+        self.toggle_view_btn.configure(state="normal" if enabled else "disabled")
+        if not enabled and self._grid_window_open():
             self.switch_to_preview_view()
 
+    def _grid_window_open(self):
+        win = getattr(self, "grid_window", None)
+        return win is not None and win.winfo_exists() and win.state() != "withdrawn"
+
+    def _ensure_grid_window(self):
+        win = getattr(self, "grid_window", None)
+        if win is not None and win.winfo_exists():
+            return
+        card_bg = ("#ffffff", "#1e1e1e")
+        card_border = ("#e5e7eb", "#2a2a2a")
+
+        win = ctk.CTkToplevel(self.root)
+        win.withdraw()
+        win.title("Grid View")
+        win.geometry("480x680")
+        win.resizable(False, False)
+        win._sf_flat = True
+        win.configure(fg_color=self._theme_bg)
+        win.transient(self.root)
+        self._grid_bg_redraw = attach_grid_background(win)
+        self._set_window_icon(win)
+        win.protocol("WM_DELETE_WINDOW", self.switch_to_preview_view)
+        win.bind("<Return>", self._grid_enter_key)
+
+        GridLabel(
+            win, text="Grid View", font=self.font_medium_bold,
+            text_color=self.main_color_adaptive, fg_color="transparent"
+        ).pack(pady=(12, 6))
+
+        toolbar = ctk.CTkFrame(win, fg_color="transparent")
+        toolbar.pack(pady=(0, 4))
+
+        self.grid_undo_btn = ctk.CTkButton(
+            toolbar, text="Undo", command=self.undo_frame_action,
+            width=76, height=30, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        self.grid_undo_btn.pack(side=tk.LEFT, padx=4)
+        self.stamp_text_face(self.grid_undo_btn)
+
+        self.grid_redo_btn = ctk.CTkButton(
+            toolbar, text="Redo", command=self.redo_frame_action,
+            width=76, height=30, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        self.grid_redo_btn.pack(side=tk.LEFT, padx=4)
+        self.stamp_text_face(self.grid_redo_btn)
+
+        self.grid_multiselect_btn = ctk.CTkButton(
+            toolbar,
+            text="Multi-select: On" if self._grid_multiselect else "Multi-select: Off",
+            command=self.toggle_grid_multiselect,
+            width=150, height=30, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        self.grid_multiselect_btn.pack(side=tk.LEFT, padx=4)
+        self.stamp_text_face(self.grid_multiselect_btn)
+
+        card = ctk.CTkFrame(
+            win, fg_color=card_bg, corner_radius=8,
+            border_width=1, border_color=card_border
+        )
+        card._sf_flat = True
+        card.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+
+        self.grid_scroll_frame = ctk.CTkScrollableFrame(
+            card, width=420, height=430, fg_color=card_bg, corner_radius=0
+        )
+        self.grid_scroll_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        self._thumb_pool = []
+        self._thumb_cells = {}
+        self._thumb_chunks = {}
+        self._setup_thumb_scroll_hooks()
+
+        arrange = ctk.CTkFrame(win, fg_color="transparent")
+        arrange.pack(pady=(0, 6))
+
+        goto_row = ctk.CTkFrame(arrange, fg_color="transparent")
+        goto_row.pack(pady=2)
+
+        GridLabel(
+            goto_row, text="Go to Image", font=self.font_tiny,
+            text_color=self.sub_color_adaptive, fg_color="transparent"
+        ).pack(side=tk.LEFT)
+
+        self.goto_image_var = tk.StringVar(value="1")
+        goto_entry = ctk.CTkEntry(
+            goto_row, textvariable=self.goto_image_var, width=56, height=28,
+            font=self.font_tiny, justify="center",
+            fg_color=("#e2e8f0", "#2b2b2b"), text_color=self.main_color_adaptive,
+            border_color=self.highlight_color_adaptive
+        )
+        goto_entry.pack(side=tk.LEFT, padx=(6, 6))
+        goto_entry.bind("<Return>", lambda e: (self._grid_goto_image(), "break")[1])
+
+        goto_btn = ctk.CTkButton(
+            goto_row, text="Go", command=self._grid_goto_image,
+            width=52, height=28, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        goto_btn.pack(side=tk.LEFT)
+        self.stamp_text_face(goto_btn)
+
+        self.goto_total_label = GridLabel(
+            goto_row, text=f"of {len(self.image_paths)}", font=self.font_tiny,
+            text_color=self.sub_color_adaptive, fg_color="transparent"
+        )
+        self.goto_total_label.pack(side=tk.LEFT, padx=(8, 0))
+
+        move_row = ctk.CTkFrame(arrange, fg_color="transparent")
+        move_row.pack(pady=2)
+
+        GridLabel(
+            move_row, text="Move selected to", font=self.font_tiny,
+            text_color=self.sub_color_adaptive, fg_color="transparent"
+        ).pack(side=tk.LEFT)
+
+        begin_btn = ctk.CTkButton(
+            move_row, text="Beginning", command=self._grid_move_to_beginning,
+            width=80, height=28, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        begin_btn.pack(side=tk.LEFT, padx=(6, 4))
+        self.stamp_text_face(begin_btn)
+
+        end_btn = ctk.CTkButton(
+            move_row, text="End", command=self._grid_move_to_end,
+            width=52, height=28, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        end_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.stamp_text_face(end_btn)
+
+        self.move_target_var = tk.StringVar(value="1")
+        move_entry = ctk.CTkEntry(
+            move_row, textvariable=self.move_target_var, width=56, height=28,
+            font=self.font_tiny, justify="center",
+            fg_color=("#e2e8f0", "#2b2b2b"), text_color=self.main_color_adaptive,
+            border_color=self.highlight_color_adaptive
+        )
+        move_entry.pack(side=tk.LEFT, padx=(0, 6))
+        move_entry.bind("<Return>", lambda e: (self._grid_move_to_frame(), "break")[1])
+
+        move_btn = ctk.CTkButton(
+            move_row, text="Move", command=self._grid_move_to_frame,
+            width=56, height=28, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        move_btn.pack(side=tk.LEFT)
+        self.stamp_text_face(move_btn)
+
+        self.grid_controls_row = ctk.CTkFrame(win, fg_color="transparent")
+        self.grid_controls_row.pack(pady=(0, 14))
+
+        self.delete_frame_btn = ctk.CTkButton(
+            self.grid_controls_row, text="Delete Selected", command=self.delete_selected_frame,
+            width=132, height=32, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        self.delete_frame_btn.pack(side=tk.LEFT, padx=5)
+        self.stamp_text_face(self.delete_frame_btn)
+
+        self.move_left_btn = ctk.CTkButton(
+            self.grid_controls_row, text="Move Left", command=self.move_frame_left,
+            width=92, height=32, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        self.move_left_btn.pack(side=tk.LEFT, padx=5)
+        self.stamp_text_face(self.move_left_btn)
+
+        self.move_right_btn = ctk.CTkButton(
+            self.grid_controls_row, text="Move Right", command=self.move_frame_right,
+            width=92, height=32, font=self.font_tiny,
+            text_color=self.main_color_adaptive
+        )
+        self.move_right_btn.pack(side=tk.LEFT, padx=5)
+        self.stamp_text_face(self.move_right_btn)
+
+        self.grid_window = win
+        self._register_drop_tree(win)
+        self.update_nav_buttons_state()
+
     def switch_to_grid_view(self):
+        if self.export_mode_var.get() != "Still Images" or len(self.image_paths) <= 1:
+            return
         self.current_singular_view = "grid"
-        self.toggle_view_btn.configure(text="Switch to Preview View")
-        self.video_canvas.pack_forget()
-        self.grid_scroll_frame.pack(fill="both", expand=True)
-        self.grid_controls_row.pack(pady=5)
+        self.toggle_view_btn.configure(text="Close Grid View")
+        self._ensure_grid_window()
+        self.grid_window.deiconify()
+        self.grid_window.lift()
+        self.goto_image_var.set(str(self.still_index + 1))
+        self.move_target_var.set(str(self.still_index + 1))
         self.populate_thumbnail_grid()
-        self.repack_singular_image_layout()
+        self.update_nav_buttons_state()
 
     def switch_to_preview_view(self):
         self.exit_rearrange_mode()
         self.current_singular_view = "preview"
         self.toggle_view_btn.configure(text="Switch to Grid View")
         self._stop_thumb_scroll()
-        self.grid_scroll_frame.pack_forget()
-        self.grid_controls_row.pack_forget()
-        self.video_canvas.pack(fill="both", expand=True)
+        self._hide_grid_window()
         self.update_frame_display()
-        self.repack_singular_image_layout()
+
+    def _hide_grid_window(self):
+        win = getattr(self, "grid_window", None)
+        if win is not None and win.winfo_exists():
+            win.withdraw()
+
+    def _grid_enter_key(self, event=None):
+        try:
+            if event is not None and event.widget.winfo_class() in ("Entry", "Spinbox", "Text"):
+                return None
+        except Exception:
+            pass
+        if not self._rearrange_mode:
+            self.start_rearrange_mode()
+            if not self._rearrange_mode:
+                return None
+            self._rearrange_grab = True
+        else:
+            self._rearrange_grab = not self._rearrange_grab
+        self.play_sound('apply.mp3')
+        self._update_thumb_selection(None, self.still_index)
+        return "break"
+
+    def _grid_goto_image(self):
+        try:
+            index = int(str(self.goto_image_var.get()).strip())
+        except (TypeError, ValueError):
+            return
+        total = len(self.image_paths)
+        if total == 0:
+            return
+        index = max(1, min(index, total))
+        self.goto_image_var.set(str(index))
+        self._navigate(index - 1, "apply.mp3")
+
+    def _grid_move_to_beginning(self):
+        self._move_selected_to(0)
+
+    def _grid_move_to_end(self):
+        self._move_selected_to(len(self.image_paths) - 1)
+
+    def _grid_move_to_frame(self):
+        try:
+            index = int(str(self.move_target_var.get()).strip())
+        except (TypeError, ValueError):
+            return
+        total = len(self.image_paths)
+        if total == 0:
+            return
+        index = max(1, min(index, total))
+        self.move_target_var.set(str(index))
+        self._move_selected_to(index - 1)
+
+    def _move_selected_to(self, target):
+        total = len(self.image_paths)
+        if total <= 1 or target < 0 or target >= total or target == self.still_index:
+            return
+        self.play_sound('moveright.mp3' if target > self.still_index else 'moveleft.mp3')
+        self._push_undo()
+        path = self.image_paths.pop(self.still_index)
+        self.image_paths.insert(target, path)
+        self.still_index = target
+        self._set_grid_selection({target})
+        self.video_path = path
+        self.exit_rearrange_mode()
+        if self._grid_window_open():
+            self._sync_visible_thumb_cells(force_content=True)
+        self.update_nav_buttons_state()
+        self.update_frame_display()
+
+    def _set_grid_selection(self, indices):
+        total = len(self.image_paths)
+        self.grid_selection = {i for i in indices if 0 <= i < total}
+
+    def _focus_grid_frame(self, index):
+        self.hide_grid_tooltip()
+        if not self.image_paths:
+            return
+        index = max(0, min(index, len(self.image_paths) - 1))
+        self.still_index = index
+        self.video_path = self.image_paths[index]
+        self._update_frame_count_label()
+        self._update_thumb_selection(None, index)
+        self.update_nav_buttons_state()
+        self.update_frame_display()
 
     def single_click_grid_image(self, index):
         self.play_sound('apply.mp3')
-        self.hide_grid_tooltip()
-        old_idx = self.still_index
-        self.still_index = index
-        self.video_path = self.image_paths[self.still_index]
+        self._set_grid_selection({index})
+        self._focus_grid_frame(index)
 
-        if len(self.image_paths) == 1:
-            self.file_name_label.configure(text=os.path.basename(self.video_path))
-        else:
-            self.file_name_label.configure(text=f"{len(self.image_paths)} Images Loaded")
+    def toggle_grid_multiselect(self):
+        self._grid_multiselect = not self._grid_multiselect
+        self.play_sound('apply.mp3' if self._grid_multiselect else 'turnoff.mp3')
+        btn = getattr(self, "grid_multiselect_btn", None)
+        if btn is not None:
+            btn.configure(
+                text="Multi-select: On" if self._grid_multiselect else "Multi-select: Off")
 
-        self._update_thumb_selection(old_idx, index)
-        self.update_nav_buttons_state()
+    def _display_name(self, name, max_chars=40):
+        if len(name) <= max_chars:
+            return name
+        stem, ext = os.path.splitext(name)
+        keep = max_chars - len(ext) - 1
+        if keep < 1:
+            return name[:max_chars - 1] + "\u2026"
+        return f"{stem[:keep]}\u2026{ext}"
+
+    def _ensure_tooltip(self):
+        win = self._tooltip_win
+        try:
+            if win is not None and win.winfo_exists():
+                return
+        except Exception:
+            pass
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.wm_overrideredirect(True)
+        lbl = tk.Label(
+            win, font=(self.font_family, 9), padx=6, pady=4,
+            relief="solid", bd=1, highlightthickness=0
+        )
+        lbl.pack()
+        self._tooltip_win = win
+        self._tooltip_lbl = lbl
+        self._tooltip_font = tkfont.Font(root=self.root, font=(self.font_family, 9))
 
     def show_grid_tooltip(self, event, filename):
-        self.hide_grid_tooltip()
-        self._tooltip_win = tk.Toplevel(self.root)
-        self._tooltip_win.wm_overrideredirect(True)
-        x = event.x_root + 15
-        y = event.y_root + 10
-        self._tooltip_win.wm_geometry(f"+{x}+{y}")
-
+        self._ensure_tooltip()
+        lbl = self._tooltip_lbl
         if ctk.get_appearance_mode().lower() == "light":
             tip_bg, tip_fg = "#e5e7eb", "#1e293b"
         else:
             tip_bg, tip_fg = "#2d2d2d", "#E2E8F0"
-
-        lbl = tk.Label(
-            self._tooltip_win,
-            text=filename,
-            font=(self.font_family, 9),
-            bg=tip_bg,
-            fg=tip_fg,
-            padx=6,
-            pady=4,
-            relief="solid",
-            bd=1,
-            highlightthickness=0
-        )
-        lbl.pack()
+        text = self._display_name(filename)
+        if lbl.cget("text") != text or lbl.cget("bg") != tip_bg:
+            lbl.configure(text=text, bg=tip_bg, fg=tip_fg)
+        font = self._tooltip_font
+        tip_w = font.measure(text) + 14
+        tip_h = font.metrics("linespace") + 10
+        x = event.x_root + 15
+        y = event.y_root + 10
+        x = min(x, max(0, self.root.winfo_screenwidth() - tip_w - 2))
+        y = min(y, max(0, self.root.winfo_screenheight() - tip_h - 2))
+        self._tooltip_win.wm_geometry(f"+{x}+{y}")
+        if self._tooltip_win.state() != "normal":
+            self._tooltip_win.deiconify()
 
     def hide_grid_tooltip(self, event=None):
-        if hasattr(self, "_tooltip_win") and self._tooltip_win:
-            try:
-                self._tooltip_win.destroy()
-            except Exception:
-                pass
-            self._tooltip_win = None
+        win = getattr(self, "_tooltip_win", None)
+        if win is None:
+            return
+        try:
+            if win.winfo_exists() and win.state() != "withdrawn":
+                win.withdraw()
+        except Exception:
+            pass
+
+    def _setup_thumb_scroll_hooks(self):
+        canvas = getattr(self.grid_scroll_frame, "_parent_canvas", None)
+        if canvas is None:
+            return
+        scrollbar = getattr(self.grid_scroll_frame, "_scrollbar", None)
+
+        def _on_yscroll(first, last):
+            if scrollbar is not None:
+                try:
+                    scrollbar.set(first, last)
+                except Exception:
+                    pass
+            self._schedule_thumb_view_refresh()
+
+        try:
+            canvas.configure(yscrollcommand=_on_yscroll)
+        except Exception:
+            pass
+        try:
+            canvas.bind("<Configure>", lambda e: self._schedule_thumb_view_refresh(), add="+")
+        except Exception:
+            pass
 
     def _stop_thumb_scroll(self):
-        if hasattr(self, '_thumb_batch_id') and self._thumb_batch_id:
+        refresh_id = getattr(self, "_thumb_refresh_id", None)
+        if refresh_id is not None:
             try:
-                self.root.after_cancel(self._thumb_batch_id)
+                self.root.after_cancel(refresh_id)
+            except Exception:
+                pass
+            self._thumb_refresh_id = None
+        batch_id = getattr(self, "_thumb_batch_id", None)
+        if batch_id:
+            try:
+                self.root.after_cancel(batch_id)
             except Exception:
                 pass
             self._thumb_batch_id = None
 
-    def populate_thumbnail_grid(self):
-        for widget in self.grid_scroll_frame.winfo_children():
+    def _schedule_thumb_view_refresh(self):
+        if getattr(self, "_thumb_refresh_id", None) is not None:
+            return
+        try:
+            self._thumb_refresh_id = self.root.after(16, self._run_thumb_view_refresh)
+        except Exception:
+            self._thumb_refresh_id = None
+
+    def _run_thumb_view_refresh(self):
+        self._thumb_refresh_id = None
+        if not self.image_paths or self.grid_scroll_frame is None:
+            return
+        if not self._grid_window_open():
+            return
+        self._sync_visible_thumb_cells(force_content=False)
+
+    def _thumb_geometry(self):
+        n = len(self.image_paths)
+        total_rows = (n + _GRID_COLS - 1) // _GRID_COLS if n else 0
+        return total_rows, max(1, total_rows * _GRID_PITCH_Y)
+
+    def _thumb_canvas(self):
+        if self.grid_scroll_frame is None:
+            return None
+        return getattr(self.grid_scroll_frame, "_parent_canvas", None)
+
+    def _ensure_thumb_chunks(self, total_rows, width):
+        canvas = self._thumb_canvas()
+        if canvas is None:
+            return False
+        try:
+            if not canvas.winfo_exists():
+                return False
+        except Exception:
+            return False
+        needed = ((total_rows + _GRID_CHUNK_ROWS - 1) // _GRID_CHUNK_ROWS
+                  if total_rows > 0 else 0)
+        bg = self._thumb_colors(False)[0]
+
+        for chunk_idx in list(self._thumb_chunks):
+            if chunk_idx >= needed:
+                info = self._thumb_chunks.pop(chunk_idx)
+                try:
+                    canvas.delete(info["item"])
+                except Exception:
+                    pass
+                try:
+                    info["frame"].destroy()
+                except Exception:
+                    pass
+
+        for chunk_idx in range(needed):
+            row_start = chunk_idx * _GRID_CHUNK_ROWS
+            rows_here = min(_GRID_CHUNK_ROWS, total_rows - row_start)
+            top = row_start * _GRID_PITCH_Y
+            height = rows_here * _GRID_PITCH_Y
+            info = self._thumb_chunks.get(chunk_idx)
+            if info is None:
+                try:
+                    frame = tk.Frame(
+                        canvas, width=width, height=height, bd=0,
+                        highlightthickness=0, bg=bg)
+                    item = canvas.create_window(
+                        0, top, window=frame, anchor="nw",
+                        width=width, height=height)
+                except Exception:
+                    continue
+                self._thumb_chunks[chunk_idx] = {
+                    "frame": frame, "item": item, "top": top,
+                    "height": height, "width": width,
+                }
+                continue
+            frame = info["frame"]
             try:
-                widget.destroy()
+                frame.configure(bg=bg)
             except Exception:
                 pass
+            if (info.get("top") != top or info.get("height") != height
+                    or info.get("width") != width):
+                try:
+                    canvas.coords(info["item"], 0, top)
+                    canvas.itemconfigure(info["item"], width=width, height=height)
+                    frame.configure(width=width, height=height)
+                except Exception:
+                    pass
+                info.update(top=top, height=height, width=width)
+        return True
 
-        if not self.image_paths:
+    def _update_thumb_scrollregion(self):
+        canvas = self._thumb_canvas()
+        if canvas is None:
             return
+        try:
+            if not canvas.winfo_exists():
+                return
+        except Exception:
+            return
+        total_rows, total_h = self._thumb_geometry()
+        width = _GRID_VIEW_WIDTH
+        try:
+            w = canvas.winfo_width()
+            if w > 1:
+                width = w
+        except Exception:
+            pass
+        key = (len(self.image_paths), total_h, width)
+        if getattr(self, "_thumb_geometry_key", None) == key:
+            return
+        self._thumb_geometry_key = key
+        if not self._ensure_thumb_chunks(total_rows, width):
+            return
+        try:
+            canvas.configure(scrollregion=(0, 0, width, total_h if total_rows else 1))
+        except Exception:
+            pass
 
+    def _thumb_visible_rows(self, total_rows):
+        if total_rows <= 0:
+            return 0, -1
+        canvas = getattr(self.grid_scroll_frame, "_parent_canvas", None)
+        top = 0.0
+        view_h = float(_GRID_VIEW_FALLBACK_HEIGHT)
+        if canvas is not None:
+            try:
+                top = float(canvas.canvasy(0))
+            except Exception:
+                top = 0.0
+            try:
+                h = float(canvas.winfo_height())
+                if h > 1:
+                    view_h = h
+            except Exception:
+                pass
+        start = max(0, int(top // _GRID_PITCH_Y) - _GRID_OVERSCAN_ROWS)
+        end = int((top + view_h) // _GRID_PITCH_Y) + _GRID_OVERSCAN_ROWS
+        end = min(total_rows - 1, end)
+        if end < start:
+            end = start
+        return start, end
+
+    def populate_thumbnail_grid(self):
         self._stop_thumb_scroll()
+        if self.grid_scroll_frame is None or self._thumb_canvas() is None:
+            return
+        for cell in list(self._thumb_cells.values()):
+            try:
+                cell.destroy()
+            except Exception:
+                pass
+        self._thumb_cells = {}
         self._thumbnail_tk_images = []
         self._thumb_rendered = 0
-        self._thumb_batch_id = None
-        self._thumb_cells = {}
-        self._thumb_render_next_batch()
+        self._thumb_geometry_key = None
+        if not self.image_paths:
+            self._update_thumb_scrollregion()
+            return
+        self._sync_visible_thumb_cells(force_content=True)
 
-    def _thumb_render_next_batch(self):
-        BATCH = 20
-        cols = 3
-        start = self._thumb_rendered
-        end = min(self._thumb_rendered + BATCH, len(self.image_paths))
+    def _sync_visible_thumb_cells(self, force_content=False):
+        canvas = self._thumb_canvas()
+        if self.grid_scroll_frame is None or canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+        except Exception:
+            return
+        n = len(self.image_paths)
+        if n == 0:
+            for cell in list(self._thumb_cells.values()):
+                try:
+                    cell.destroy()
+                except Exception:
+                    pass
+            self._thumb_cells = {}
+            self._update_thumb_scrollregion()
+            return
+
+        total_rows, _ = self._thumb_geometry()
+        self._update_thumb_scrollregion()
+        first_row, last_row = self._thumb_visible_rows(total_rows)
+        start = first_row * _GRID_COLS
+        end = min(n, (last_row + 1) * _GRID_COLS)
+        wanted = set(range(start, end))
+
+        for idx in list(self._thumb_cells.keys()):
+            if idx not in wanted:
+                cell = self._thumb_cells.pop(idx)
+                try:
+                    cell.destroy()
+                except Exception:
+                    pass
 
         for idx in range(start, end):
-            cell = self._build_thumb_cell(idx, cols)
-            if cell:
-                self._thumb_cells[idx] = cell
+            cell = self._thumb_cells.get(idx)
+            if cell is None:
+                cell = self._create_thumb_cell(idx)
+                if cell is not None:
+                    self._thumb_cells[idx] = cell
+            elif force_content or getattr(cell, "_thumb_path", None) != self.image_paths[idx]:
+                self._set_thumb_cell_content(idx, cell)
 
-        self._thumb_rendered = end
-
-        if self._thumb_rendered < len(self.image_paths):
-            self._thumb_batch_id = self.root.after(50, self._thumb_render_next_batch)
+        for idx, cell in list(self._thumb_cells.items()):
+            self._style_thumb_cell(idx, cell)
 
     def _thumb_colors(self, selected):
         if ctk.get_appearance_mode().lower() == "light":
             return ("#f3f4f6", "#f5c518" if selected else "#e5e7eb")
-        return ("#1a1a1a", "#f5c518" if selected else "#1a1a1a")
+        return ("#1e1e1e", "#f5c518" if selected else "#2a2a2a")
 
-    def _build_thumb_cell(self, idx, cols):
-        path = self.image_paths[idx]
+    def _thumb_flat_rgb(self):
+        bg = self._thumb_colors(False)[0].lstrip("#")
+        return tuple(int(bg[i:i + 2], 16) for i in (0, 2, 4))
+
+    def _thumb_style_for(self, idx):
+        selected = (idx in self.grid_selection) or (idx == self.still_index)
+        bg, border = self._thumb_colors(selected)
+        if (idx == self.still_index and self._rearrange_mode
+                and self._rearrange_grab):
+            bg = "#fde68a" if ctk.get_appearance_mode().lower() == "light" else "#6b5510"
+        return bg, border
+
+    def _style_thumb_cell(self, idx, cell):
+        style = self._thumb_style_for(idx)
+        if getattr(cell, "_thumb_style", None) == style:
+            return
+        cell._thumb_style = style
+        bg, border = style
         try:
-            raw_img = Image.open(path)
-            flat_img = Image.new("RGB", (70, 52), (26, 26, 26))
-            temp_img = raw_img.copy()
-            temp_img.thumbnail((70, 52), Image.Resampling.NEAREST)
-            x_offset = (70 - temp_img.width) // 2
-            y_offset = (52 - temp_img.height) // 2
-            if raw_img.mode in ("RGBA", "LA") or (raw_img.mode == "P" and "transparency" in raw_img.info):
-                try:
-                    alpha_mask = temp_img.convert("RGBA").split()[3]
-                    flat_img.paste(temp_img, (x_offset, y_offset), mask=alpha_mask)
-                except Exception:
-                    flat_img.paste(temp_img.convert("RGB"), (x_offset, y_offset))
-            else:
+            cell.configure(bg=bg, highlightbackground=border)
+            cell._thumb_img_lbl.configure(bg=bg)
+            cell._thumb_txt_lbl.configure(bg=bg)
+        except Exception:
+            pass
+
+    def _make_thumb_pil(self, raw_img, flat_rgb=None):
+        if flat_rgb is None:
+            flat_rgb = self._thumb_flat_rgb()
+        flat_img = Image.new("RGB", (_THUMB_W, _THUMB_H), flat_rgb)
+        has_alpha = (raw_img.mode in ("RGBA", "LA")
+                     or (raw_img.mode == "P" and "transparency" in raw_img.info))
+        try:
+            if raw_img.format == "JPEG":
+                raw_img.draft("RGB", (_THUMB_W * 2, _THUMB_H * 2))
+        except Exception:
+            pass
+        temp_img = raw_img
+        temp_img.thumbnail((_THUMB_W, _THUMB_H), Image.Resampling.NEAREST)
+        x_offset = (_THUMB_W - temp_img.width) // 2
+        y_offset = (_THUMB_H - temp_img.height) // 2
+        if has_alpha:
+            try:
+                alpha_mask = temp_img.convert("RGBA").split()[3]
+                flat_img.paste(temp_img, (x_offset, y_offset), mask=alpha_mask)
+            except Exception:
                 flat_img.paste(temp_img.convert("RGB"), (x_offset, y_offset))
+        else:
+            flat_img.paste(temp_img.convert("RGB"), (x_offset, y_offset))
+        return flat_img
 
-            tk_thumb = ImageTk.PhotoImage(flat_img)
-            self._thumbnail_tk_images.append(tk_thumb)
+    def _thumb_worker_loop(self):
+        while True:
+            job = self._thumb_job_queue.get()
+            if job is None:
+                return
+            gen, path, flat_rgb = job
+            pil = None
+            try:
+                with Image.open(path) as raw_img:
+                    pil = self._make_thumb_pil(raw_img, flat_rgb)
+            except Exception:
+                pil = None
+            self._thumb_queue.put((gen, path, pil))
 
-            is_selected = (idx == self.still_index)
-            bg_clr, border_clr = self._thumb_colors(is_selected)
+    def _ensure_thumb_workers(self):
+        self._thumb_workers = [t for t in self._thumb_workers if t.is_alive()]
+        while len(self._thumb_workers) < self._thumb_max_workers:
+            t = threading.Thread(
+                target=self._thumb_worker_loop, daemon=True,
+                name="sigmaflip-thumb")
+            t.start()
+            self._thumb_workers.append(t)
+
+    def _request_thumb_decode(self, path):
+        if path in self._thumb_pending:
+            return
+        cached = self._thumb_cache.get(path)
+        if cached is not None and cached is not _THUMB_QUEUED:
+            return
+        gen = self._thumb_generation
+        self._thumb_pending[path] = gen
+        flat_rgb = self._thumb_flat_rgb()
+        self._ensure_thumb_workers()
+        self._thumb_job_queue.put((gen, path, flat_rgb))
+        self._schedule_thumb_poll()
+
+    def _schedule_thumb_poll(self):
+        if getattr(self, "_thumb_poll_id", None) is None:
+            self._thumb_poll_id = self.root.after(25, self._poll_thumb_results)
+
+    def _poll_thumb_results(self):
+        self._thumb_poll_id = None
+        changed_paths = set()
+        while True:
+            try:
+                gen, path, pil = self._thumb_queue.get_nowait()
+            except queue.Empty:
+                break
+            if self._thumb_pending.get(path) == gen:
+                self._thumb_pending.pop(path, None)
+            if gen != self._thumb_generation:
+                continue
+            if pil is None:
+                if self._thumb_cache.get(path) is _THUMB_QUEUED:
+                    self._thumb_cache.pop(path, None)
+                continue
+            self._thumb_cache[path] = pil
+            changed_paths.add(path)
+        if changed_paths:
+            for idx, cell in list(self._thumb_cells.items()):
+                path = getattr(cell, "_thumb_path", None)
+                if path in changed_paths:
+                    try:
+                        self._set_thumb_cell_image(path, cell)
+                    except Exception:
+                        pass
+        if self._thumb_pending:
+            self._schedule_thumb_poll()
+
+    def _thumb_placeholder_photo(self):
+        photo = self._thumb_placeholder_cache.get("photo")
+        if photo is None:
+            pil = Image.new("RGB", (_THUMB_W, _THUMB_H), self._thumb_flat_rgb())
+            photo = ImageTk.PhotoImage(pil)
+            self._thumb_placeholder_cache["photo"] = photo
+        return photo
+
+    def _set_thumb_cell_image(self, path, cell):
+        photo = self._thumb_photo_cache.get(path)
+        if photo is None:
+            pil = self._thumb_cache.get(path)
+            if pil is not None and pil is not _THUMB_QUEUED:
+                try:
+                    photo = ImageTk.PhotoImage(pil)
+                    self._thumb_photo_cache[path] = photo
+                except Exception:
+                    photo = None
+        if photo is None:
+            photo = self._thumb_placeholder_photo()
+            self._request_thumb_decode(path)
+        if getattr(cell, "_thumb_shown_photo", None) is not photo:
+            try:
+                cell._thumb_img_lbl.configure(image=photo)
+            except Exception:
+                return
+            cell._thumb_shown_photo = photo
+
+    def _set_thumb_cell_content(self, idx, cell):
+        path = self.image_paths[idx]
+        cell._thumb_idx = idx
+        cell._thumb_path = path
+        display_name = self._display_name(os.path.basename(path), 12)
+        text = f"Frame {idx + 1}\n{display_name}"
+        try:
+            if cell._thumb_txt_lbl.cget("text") != text:
+                cell._thumb_txt_lbl.configure(text=text)
+        except Exception:
+            pass
+        self._set_thumb_cell_image(path, cell)
+
+    def _create_thumb_cell(self, idx):
+        try:
+            row = idx // _GRID_COLS
+            col = idx % _GRID_COLS
+            chunk_idx = row // _GRID_CHUNK_ROWS
+            chunk = self._thumb_chunks.get(chunk_idx)
+            if chunk is None:
+                total_rows, _ = self._thumb_geometry()
+                canvas = self._thumb_canvas()
+                width = _GRID_VIEW_WIDTH
+                if canvas is not None:
+                    try:
+                        w = canvas.winfo_width()
+                        if w > 1:
+                            width = w
+                    except Exception:
+                        pass
+                self._ensure_thumb_chunks(total_rows, width)
+                chunk = self._thumb_chunks.get(chunk_idx)
+            if chunk is None:
+                return None
+            local_row = row - chunk_idx * _GRID_CHUNK_ROWS
+            bg_clr, border_clr = self._thumb_style_for(idx)
             text_clr = "#4b5563" if ctk.get_appearance_mode().lower() == "light" else self.sub_color_adaptive[1]
 
-            filename = os.path.basename(path)
-            display_name = filename[:9] + "..." if len(filename) > 12 else filename
-
-            cell = tk.Frame(self.grid_scroll_frame, bg=bg_clr,
+            cell = tk.Frame(chunk["frame"], bg=bg_clr,
                             highlightbackground=border_clr,
                             highlightthickness=3,
-                            bd=0, width=92, height=105)
+                            bd=0, width=_GRID_CELL_W, height=_GRID_CELL_H)
             cell.pack_propagate(False)
 
-            img_lbl = tk.Label(cell, image=tk_thumb, bg=bg_clr, bd=0, cursor="hand2")
+            img_lbl = tk.Label(cell, bg=bg_clr, bd=0, cursor="hand2")
             img_lbl.pack(pady=(4, 2), padx=4)
 
-            txt_lbl = tk.Label(cell, text=f"Frame {idx + 1}\n{display_name}",
+            txt_lbl = tk.Label(cell, text="",
                                font=(self.font_family, 9), fg=text_clr, bg=bg_clr,
                                justify="center", cursor="hand2")
             txt_lbl.pack(pady=(0, 4), padx=4, fill="x")
 
+            cell._thumb_idx = idx
+            cell._thumb_img_lbl = img_lbl
+            cell._thumb_txt_lbl = txt_lbl
+            cell._thumb_style = (bg_clr, border_clr)
+            cell._thumb_path = None
+            cell._thumb_shown_photo = None
+
             for widget in (cell, img_lbl, txt_lbl):
-                widget.bind("<Button-1>", lambda e, c=cell: self._on_thumb_click(c))
+                widget.bind("<Button-1>", lambda e, c=cell: self._on_thumb_click(c, e))
             for widget in (img_lbl, txt_lbl):
                 widget.bind("<Enter>", lambda e, c=cell: self._on_thumb_hover(e, c))
                 widget.bind("<Leave>", self.hide_grid_tooltip)
 
-            row = idx // cols
-            col = idx % cols
-            cell.grid(row=row, column=col, padx=8, pady=8)
+            cell.place(x=_GRID_PAD + col * _GRID_PITCH_X,
+                       y=_GRID_PAD + local_row * _GRID_PITCH_Y)
+            self._set_thumb_cell_content(idx, cell)
             return cell
         except Exception as e:
             print(f"Thumb cell {idx} error: {e}")
             return None
 
     def _update_thumb_selection(self, old_idx, new_idx):
-        def_bg, def_border = self._thumb_colors(False)
-        sel_bg, sel_border = self._thumb_colors(True)
-
-        for idx, bg, border, thick in [
-            (old_idx, def_bg, def_border, 3),
-            (new_idx, sel_bg, sel_border, 3),
-        ]:
-            cell = self._thumb_cells.get(idx)
-            if not cell:
-                continue
-            cell.configure(bg=bg, highlightbackground=border, highlightthickness=thick)
-            for child in cell.winfo_children():
-                try:
-                    child.configure(bg=bg)
-                except Exception:
-                    pass
-        self._apply_grab_tint()
+        for idx, cell in list(self._thumb_cells.items()):
+            self._style_thumb_cell(idx, cell)
 
     def _apply_grab_tint(self):
-        """The grabbed frame (Enter during rearrange) gets a tinted tile so the grab is
-        visible: the gold outline alone is the plain cursor, so without this Enter looks
-        like it did nothing."""
         cell = self._thumb_cells.get(self.still_index)
-        if not cell:
+        if cell is None:
             return
-        if self._rearrange_mode and self._rearrange_grab:
-            bg = ("#fde68a" if ctk.get_appearance_mode().lower() == "light" else "#6b5510")
-        else:
-            bg = self._thumb_colors(True)[0]
-        try:
-            cell.configure(bg=bg)
-            for child in cell.winfo_children():
-                child.configure(bg=bg)
-        except Exception:
-            pass
+        self._style_thumb_cell(self.still_index, cell)
 
     def _thumb_index_of(self, cell):
-        for idx, c in self._thumb_cells.items():
-            if c is cell:
-                return idx
+        idx = getattr(cell, "_thumb_idx", None)
+        if idx is not None and self._thumb_cells.get(idx) is cell:
+            return idx
         return None
 
-    def _on_thumb_click(self, cell):
+    def _on_thumb_click(self, cell, event=None):
         idx = self._thumb_index_of(cell)
-        if idx is not None:
+        if idx is None or not self.image_paths:
+            return
+        mods = getattr(event, "state", 0)
+        shift = bool(mods & 0x1)
+        ctrl = bool(mods & 0x4) or (IS_MAC and bool(mods & 0x8))
+        if self._grid_multiselect and not (shift or ctrl):
+            self.play_sound('apply.mp3')
+            if idx in self.grid_selection:
+                if idx != self.still_index:
+                    self.grid_selection.discard(idx)
+                    self._update_thumb_selection(None, self.still_index)
+            else:
+                self.grid_selection.add(idx)
+                self._focus_grid_frame(idx)
+            return
+        if shift:
+            lo, hi = sorted((self.still_index, idx))
+            self.play_sound('apply.mp3')
+            self._set_grid_selection(range(lo, hi + 1))
+            self._focus_grid_frame(idx)
+        elif ctrl:
+            if idx == self.still_index:
+                return
+            self.play_sound('apply.mp3')
+            if idx in self.grid_selection:
+                self.grid_selection.discard(idx)
+            else:
+                self.grid_selection.add(idx)
+            self._update_thumb_selection(None, self.still_index)
+        else:
             self.single_click_grid_image(idx)
 
     def _on_thumb_hover(self, event, cell):
@@ -2017,57 +2928,163 @@ class SIGMAFLIP:
             self.show_grid_tooltip(event, os.path.basename(self.image_paths[idx]))
 
     def _swap_thumb_cells(self, idx1, idx2):
-        if idx1 not in self._thumb_cells or idx2 not in self._thumb_cells:
-            return
-        cell1 = self._thumb_cells[idx1]
-        cell2 = self._thumb_cells[idx2]
-        info1, info2 = cell1.grid_info(), cell2.grid_info()
-        cell1.grid_remove()
-        cell2.grid_remove()
-        cell1.grid(row=info2['row'], column=info2['column'], padx=8, pady=8)
-        cell2.grid(row=info1['row'], column=info1['column'], padx=8, pady=8)
-        self._thumb_cells[idx1], self._thumb_cells[idx2] = cell2, cell1
+        for idx in (idx1, idx2):
+            cell = self._thumb_cells.get(idx)
+            if cell is not None and 0 <= idx < len(self.image_paths):
+                self._set_thumb_cell_content(idx, cell)
+                self._style_thumb_cell(idx, cell)
 
-    def delete_selected_frame(self):
-        if not self.image_paths or len(self.image_paths) <= 1:
-            return
-        self.play_sound('del.mp3')
-        del self.image_paths[self.still_index]
+    def _restore_file_label(self):
+        if self.export_mode_var.get() == "Still Images":
+            self._update_frame_count_label()
+        elif self.video_path:
+            self.file_name_label.configure(text=self._display_name(os.path.basename(self.video_path)))
+        else:
+            self.file_name_label.configure(text="No File Loaded")
+        self.file_name_label.configure(text_color=self.sub_color_adaptive)
 
-        self.still_index = min(self.still_index, len(self.image_paths) - 1)
-        self.video_path = self.image_paths[self.still_index]
+    def _refresh_after_export(self):
+        self.update_frame_display()
+        self._restore_file_label()
+
+    def _update_frame_count_label(self):
+        if not self.image_paths:
+            self.file_name_label.configure(text="No Images Loaded")
+            self.export_btn.configure(text="Export Frame")
+            return
         if len(self.image_paths) == 1:
-            self.file_name_label.configure(text=os.path.basename(self.video_path))
+            self.file_name_label.configure(text=self._display_name(os.path.basename(self.image_paths[0])))
             self.export_btn.configure(text="Export Frame")
         else:
             self.file_name_label.configure(text=f"{len(self.image_paths)} Images Loaded")
             self.export_btn.configure(text="Export Frames")
 
-        if self.current_singular_view == "grid":
-            self.populate_thumbnail_grid()
-        else:
-            self.update_frame_display()
+    def _push_undo(self):
+        if not self.image_paths:
+            return
+        self._undo_stack.append((list(self.image_paths), self.still_index))
+        del self._undo_stack[:-50]
+        self._redo_stack.clear()
+
+    def _apply_frame_snapshot(self, paths, cursor):
+        self.exit_rearrange_mode()
+        self.image_paths = paths
+        self.still_index = max(0, min(cursor, len(paths) - 1))
+        self.video_path = self.image_paths[self.still_index]
+        self._set_grid_selection({self.still_index})
+        self._update_frame_count_label()
+        self.export_btn.configure(state="normal")
+        if self._grid_window_open():
+            self._sync_visible_thumb_cells(force_content=True)
+        self.update_frame_display()
         self.update_nav_buttons_state()
+        self._update_grid_toggle_state()
         self.check_timing_warnings(show_popup=False)
 
+    def undo_frame_action(self):
+        if not self._undo_stack:
+            return False
+        paths, cursor = self._undo_stack.pop()
+        if not paths:
+            return False
+        self.play_sound('undo.mp3')
+        self._redo_stack.append((list(self.image_paths), self.still_index))
+        del self._redo_stack[:-50]
+        self._apply_frame_snapshot(paths, cursor)
+        return True
+
+    def redo_frame_action(self):
+        if not self._redo_stack:
+            return False
+        paths, cursor = self._redo_stack.pop()
+        if not paths:
+            return False
+        self.play_sound('redo.mp3')
+        self._undo_stack.append((list(self.image_paths), self.still_index))
+        del self._undo_stack[:-50]
+        self._apply_frame_snapshot(paths, cursor)
+        return True
+
+    def delete_selected_frame(self):
+        if not self.image_paths or len(self.image_paths) <= 1:
+            return
+        sel = sorted(self.grid_selection) if self.grid_selection else [self.still_index]
+        sel = [i for i in sel if 0 <= i < len(self.image_paths)]
+        sel = sel[:len(self.image_paths) - 1]
+        if not sel:
+            return
+        self.play_sound('del.mp3')
+        self._push_undo()
+        for i in reversed(sel):
+            del self.image_paths[i]
+
+        self.still_index = min(sel[0], len(self.image_paths) - 1)
+        self.video_path = self.image_paths[self.still_index]
+        self._set_grid_selection({self.still_index})
+        self._update_frame_count_label()
+
+        if self._grid_window_open():
+            self._sync_visible_thumb_cells(force_content=True)
+        self.update_frame_display()
+        self.update_nav_buttons_state()
+        self._update_grid_toggle_state()
+        self.check_timing_warnings(show_popup=False)
+
+    def _batch_move(self, start, end, direction):
+        self.play_sound('moveleft.mp3' if direction < 0 else 'moveright.mp3')
+        self._push_undo()
+        moved = _shift_contiguous_block(self.image_paths, start, end, direction)
+        if not moved:
+            self._undo_stack.pop()
+            return
+        new_start, new_end = moved
+        self.still_index = new_start
+        self.grid_selection = set(range(new_start, new_end + 1))
+        self.video_path = self.image_paths[self.still_index]
+        self._update_frame_count_label()
+        if self._grid_window_open():
+            self._sync_visible_thumb_cells(force_content=True)
+        self.update_nav_buttons_state()
+        self.update_frame_display()
+
+    def _contiguous_selection(self):
+        sel = sorted(self.grid_selection)
+        if len(sel) > 1 and sel == list(range(sel[0], sel[-1] + 1)):
+            return sel[0], sel[-1]
+        return None
+
     def move_frame_left(self):
+        block = self._contiguous_selection()
+        if block is not None:
+            if block[0] > 0:
+                self._batch_move(block[0], block[1], -1)
+            return
         if self.still_index > 0:
             self.play_sound('moveleft.mp3')
+            self._push_undo()
             idx = self.still_index
             self.image_paths[idx], self.image_paths[idx - 1] = self.image_paths[idx - 1], self.image_paths[idx]
             self.still_index -= 1
             self.video_path = self.image_paths[self.still_index]
+            self._set_grid_selection({self.still_index})
             self._swap_thumb_cells(idx, idx - 1)
             self._update_thumb_selection(idx, self.still_index)
             self.update_nav_buttons_state()
 
     def move_frame_right(self):
+        block = self._contiguous_selection()
+        if block is not None:
+            if block[1] < len(self.image_paths) - 1:
+                self._batch_move(block[0], block[1], 1)
+            return
         if self.still_index < len(self.image_paths) - 1:
             self.play_sound('moveright.mp3')
+            self._push_undo()
             idx = self.still_index
             self.image_paths[idx], self.image_paths[idx + 1] = self.image_paths[idx + 1], self.image_paths[idx]
             self.still_index += 1
             self.video_path = self.image_paths[self.still_index]
+            self._set_grid_selection({self.still_index})
             self._swap_thumb_cells(idx, idx + 1)
             self._update_thumb_selection(idx, self.still_index)
             self.update_nav_buttons_state()
@@ -2093,17 +3110,32 @@ class SIGMAFLIP:
                     self.advanced_settings[k] = advanced[k]
             self.advanced_settings["pixel_precision"] = bool(self.advanced_settings.get("pixel_precision", False))
             self.advanced_settings["black_and_white"] = bool(self.advanced_settings.get("black_and_white", False))
+            self.advanced_settings["invert_bw"] = bool(self.advanced_settings.get("invert_bw", False))
+            self.advanced_settings["highlight_layer_separation"] = (
+                bool(self.advanced_settings.get("highlight_layer_separation", False))
+                and self.advanced_settings["black_and_white"]
+            )
+            if self.advanced_settings.get("layer1_color") not in LAYER_COLORS:
+                self.advanced_settings["layer1_color"] = "black"
+            if self.advanced_settings.get("layer2_color") not in LAYER_COLORS:
+                self.advanced_settings["layer2_color"] = "red"
+            self.advanced_settings["swap_layers"] = bool(self.advanced_settings.get("swap_layers", False))
+            self.advanced_settings["pit_auto_delete"] = bool(self.advanced_settings.get("pit_auto_delete", True))
             self.advanced_settings["contrast"] = max(0.1, min(3.0, float(self.advanced_settings.get("contrast", 1.0))))
+            self.advanced_settings["brightness"] = max(0.2, min(2.0, float(self.advanced_settings.get("brightness", 1.0))))
             self.advanced_settings["album_capacity"] = max(1, int(self.advanced_settings.get("album_capacity", 100)))
             self.advanced_settings["jpg_quality"] = max(1, min(100, int(self.advanced_settings.get("jpg_quality", 95))))
-            self.advanced_settings["watermark_scale"] = max(5, min(100, int(self.advanced_settings.get("watermark_scale", 40))))
+            self.advanced_settings["watermark_scale"] = max(20, min(80, int(self.advanced_settings.get("watermark_scale", 50))))
             wm_path = self.advanced_settings.get("watermark_path")
             if wm_path and not os.path.isfile(wm_path):
                 self.advanced_settings["watermark_path"] = ""
             if self.advanced_settings.get("dither_mode") in ("Bayer 16x16", "Bayer 32x32"):
                 self.advanced_settings["dither_mode"] = "None"
+            if self.advanced_settings.get("dither_mode") == "Flipnote Memory Saver (Experimental)":
+                self.advanced_settings["dither_mode"] = "Flipnote Memory Saver"
 
             self.audio_enabled = config.get("audio_enabled", True)
+            self.sfx_muted = config.get("sfx_muted", False)
             self.continuous_export = config.get("continuous_export", False)
             self.bg_type = config.get("bg_type", "black")
             self.bg_image_path = config.get("bg_image_path", None)
@@ -2112,6 +3144,7 @@ class SIGMAFLIP:
             self.bg_type_var.set(self.bg_type)
             self.export_structure_var.set(self.export_structure)
             self.audio_menu_var.set(self.audio_enabled)
+            self.sfx_mute_var.set(self.sfx_muted)
             self.continuous_export_var.set(self.continuous_export)
             self.set_bg_menu_type(self.bg_type, silent=True)
             self.set_struct_menu_type(self.export_structure, silent=True)
@@ -2136,9 +3169,11 @@ class SIGMAFLIP:
 
             if stored_mode == "Still Images":
                 self.repack_singular_image_layout()
+                self.file_name_label.configure(text="No Images Loaded")
                 self.update_nav_buttons_state()
             else:
                 self.repack_video_layout()
+                self.file_name_label.configure(text="No Video Loaded")
 
             if src == self._legacy_config_filepath:
                 try:
@@ -2155,6 +3190,7 @@ class SIGMAFLIP:
                 "export_mode": self.export_mode_var.get(),
                 "continuous_export": self.continuous_export,
                 "audio_enabled": self.audio_enabled,
+                "sfx_muted": self.sfx_muted,
                 "bg_type": self.bg_type,
                 "bg_image_path": self.bg_image_path if self.bg_image_path else "",
                 "export_structure": self.export_structure,
@@ -2173,13 +3209,14 @@ class SIGMAFLIP:
         for w in (
             self.timeline_slider, self.limit_indicator, self.tile_config_row,
             self.sf_frame, self.config_row, self.ctrl_row, self.progress_bar,
-            self.nav_row, self.grid_controls_row, self.toggle_view_btn,
-            self.grid_scroll_frame, self.load_btn, self.play_btn, self.export_btn,
+            self.nav_row, self.toggle_view_btn, self.load_btn, self.paste_btn, self.play_btn,
+            self.export_btn, self.cancel_btn,
         ):
             w.pack_forget()
 
     def repack_video_layout(self):
         self._forget_all_widgets()
+        self._hide_grid_window()
 
         self.video_canvas.pack(fill="both", expand=True)
         self.current_singular_view = "preview"
@@ -2204,13 +3241,10 @@ class SIGMAFLIP:
         self._forget_all_widgets()
 
         self.toggle_view_btn.pack(pady=4)
-        if self.current_singular_view == "grid":
-            self.grid_scroll_frame.pack(fill="both", expand=True)
-            self.grid_controls_row.pack(pady=5)
-            self.nav_row.pack(pady=5)
-        else:
-            self.video_canvas.pack(fill="both", expand=True)
-            self.nav_row.pack(pady=5)
+        self.video_canvas.pack(fill="both", expand=True)
+        self.nav_row.pack(pady=5)
+        self.export_btn.configure(
+            text="Export Frames" if len(self.image_paths) > 1 else "Export Frame")
 
         self.limit_indicator.pack(pady=3)
         if self.scale_mode in ("Tiles", "Tiles Stretched"):
@@ -2218,10 +3252,12 @@ class SIGMAFLIP:
         self.config_row.pack(pady=4, fill="x", padx=45)
 
         self.load_btn.pack(side=tk.LEFT, padx=3)
+        self.paste_btn.pack(side=tk.LEFT, padx=3)
         self.export_btn.pack(side=tk.LEFT, padx=3)
 
         self.ctrl_row.pack(pady=5)
         self.progress_bar.pack(fill="x", padx=45, pady=8)
+        self._refresh_paste_button()
 
     def on_export_mode_change(self, value):
         self.play_sound('apply.mp3')
@@ -2233,7 +3269,11 @@ class SIGMAFLIP:
             self.gif_img.close()
             self.gif_img = None
         self.video_path = None
+        self._scanned_frame_cache.clear()
         self.image_paths = []
+        self._set_grid_selection(set())
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self.file_name_label.configure(text="No File Loaded")
         self._set_icon(self.play_btn, 'play', "disabled")
         self.export_btn.configure(state="disabled")
@@ -2245,9 +3285,10 @@ class SIGMAFLIP:
 
         if value == "Still Images":
             self.current_singular_view = "preview"
+            self._hide_grid_window()
             self.toggle_view_btn.configure(text="Switch to Grid View")
             self.repack_singular_image_layout()
-            self.file_name_label.configure(text="No Image Loaded")
+            self.file_name_label.configure(text="No Images Loaded")
             self.export_btn.configure(text="Export Frame")
             self.limit_indicator.configure(text="Export Frames: 0 / 999", text_color=self.sub_color_adaptive)
             self.update_nav_buttons_state()
@@ -2260,6 +3301,8 @@ class SIGMAFLIP:
                 text_color=self.sub_color_adaptive
             )
             self.export_btn.configure(text="Export Frames")
+
+        self._update_grid_toggle_state()
 
     def toggle_export_mode(self):
         new_mode = "Still Images" if self.export_mode_var.get() != "Still Images" else "Video Frames"
@@ -2279,54 +3322,7 @@ class SIGMAFLIP:
             if not file_paths:
                 self.play_sound('back.mp3')
                 return
-
-            valid_paths = []
-            invalid_files = []
-            for selected_path in file_paths:
-                valid, error = self._validate_still_image(selected_path)
-                if valid:
-                    valid_paths.append(selected_path)
-                else:
-                    invalid_files.append(f"{os.path.basename(selected_path)}: {error}")
-
-            if not valid_paths:
-                self.play_sound('warning.mp3')
-                messagebox.showerror(
-                    "No Valid Images",
-                    "None of the selected images could be safely loaded.\n\n"
-                    + "\n".join(invalid_files[:8])
-                )
-                return
-
-            if invalid_files:
-                self.play_sound('warning.mp3')
-                messagebox.showwarning(
-                    "Some Images Skipped",
-                    "The following files were skipped because they could not be safely loaded:\n\n"
-                    + "\n".join(invalid_files[:8])
-                    + ("\n\nAdditional invalid files were also skipped." if len(invalid_files) > 8 else "")
-                )
-
-            self.image_paths = valid_paths
-            self.still_index = 0
-            self.video_path = self.image_paths[self.still_index]
-
-            if len(self.image_paths) == 1:
-                self.file_name_label.configure(text=os.path.basename(self.video_path))
-                self.export_btn.configure(text="Export Frame")
-            else:
-                self.file_name_label.configure(text=f"{len(self.image_paths)} Images Loaded")
-                self.export_btn.configure(text="Export Frames")
-
-            self.export_btn.configure(state="normal")
-            self.update_nav_buttons_state()
-
-            if self.current_singular_view == "grid":
-                self.populate_thumbnail_grid()
-            else:
-                self.update_frame_display()
-
-            self.check_timing_warnings(show_popup=False)
+            self._open_still_images(file_paths)
             return
 
         file_path = filedialog.askopenfilename(
@@ -2335,7 +3331,452 @@ class SIGMAFLIP:
         if not file_path:
             self.play_sound('back.mp3')
             return
+        self._open_video_file(file_path)
 
+    def _open_still_images(self, file_paths, already_validated=False):
+        valid_paths = []
+        invalid_files = []
+        if already_validated:
+            valid_paths = list(file_paths)
+        else:
+            for selected_path in file_paths:
+                valid, error = self._validate_still_image(selected_path)
+                if valid:
+                    valid_paths.append(selected_path)
+                else:
+                    invalid_files.append(f"{os.path.basename(selected_path)}: {error}")
+
+        if not valid_paths:
+            self.play_sound('warning.mp3')
+            messagebox.showerror(
+                "No Valid Images",
+                "None of the selected images could be safely loaded.\n\n"
+                + "\n".join(invalid_files[:8])
+            )
+            return False
+
+        if invalid_files:
+            self.play_sound('warning.mp3')
+            messagebox.showwarning(
+                "Some Images Skipped",
+                "The following files were skipped because they could not be safely loaded:\n\n"
+                + "\n".join(invalid_files[:8])
+                + ("\n\nAdditional invalid files were also skipped." if len(invalid_files) > 8 else "")
+            )
+
+        self.image_paths = valid_paths
+        self.still_index = 0
+        self.video_path = self.image_paths[0]
+        self._set_grid_selection({0})
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._update_frame_count_label()
+
+        self.export_btn.configure(state="normal")
+        self.update_nav_buttons_state()
+        self._update_grid_toggle_state()
+
+        if self._grid_window_open():
+            self.populate_thumbnail_grid()
+        self.update_frame_display()
+
+        self.check_timing_warnings(show_popup=False)
+        return True
+
+    def _on_window_focus_out(self, event=None):
+        self._last_focus_out_at = time.perf_counter()
+        try:
+            path = str(self.root.tk.call("focus"))
+            if path:
+                if str(self.root.tk.call("winfo", "class", path)) == "Menu":
+                    return
+                if str(self.root.tk.call("winfo", "toplevel", path)) == str(self.root):
+                    for name in ("aspect_menu", "export_mode_menu"):
+                        option = getattr(self, name, None)
+                        if option is None:
+                            continue
+                        dropdown = getattr(option, "_dropdown_menu", None)
+                        try:
+                            is_open = dropdown is not None and dropdown.winfo_viewable()
+                        except Exception:
+                            is_open = False
+                        if not is_open:
+                            option._close_on_next_click = False
+                    return
+        except Exception:
+            pass
+        self._dismiss_open_menus()
+
+    def _on_window_unmap(self, event=None):
+        if event is None or event.widget is self.root:
+            self._dismiss_open_menus()
+
+    def _dismiss_open_menus(self):
+        for name in ("aspect_menu", "export_mode_menu"):
+            option = getattr(self, name, None)
+            if option is not None:
+                option._close_on_next_click = False
+
+        if IS_LINUX:
+            root = self.root
+            paths = []
+
+            def add_path(path):
+                if not path or path in paths:
+                    return
+                try:
+                    if root.tk.call("winfo", "exists", path):
+                        paths.append(path)
+                except Exception:
+                    pass
+
+            for key in ("activeMenu", "popup", "window"):
+                try:
+                    add_path(str(root.tk.eval("set ::tk::Priv(%s)" % key)))
+                except Exception:
+                    pass
+
+            def walk(path):
+                try:
+                    if (root.tk.call("winfo", "class", path) == "Menu"
+                            and root.tk.call("winfo", "ismapped", path)
+                            and root.tk.call(path, "cget", "-type") != "menubar"):
+                        add_path(path)
+                    children = root.tk.splitlist(root.tk.call("winfo", "children", path))
+                except Exception:
+                    return
+                for child in children:
+                    child = str(child)
+                    if child.startswith(str(path)):
+                        walk(child)
+
+            walk(".")
+            for path in paths:
+                try:
+                    root.tk.call("tk::MenuUnpost", path)
+                except Exception:
+                    pass
+            return
+
+        menus = []
+        for name in ("menubar", "options_menu", "bg_menu", "struct_menu", "console_menu"):
+            menu = getattr(self, name, None)
+            if menu is not None:
+                menus.append(menu)
+        for name in ("aspect_menu", "export_mode_menu"):
+            option = getattr(self, name, None)
+            if option is None:
+                continue
+            dropdown = getattr(option, "_dropdown_menu", None)
+            if dropdown is not None:
+                menus.append(dropdown)
+        for menu in menus:
+            try:
+                menu.unpost()
+            except Exception:
+                pass
+        for menu in menus:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _on_window_focus(self, event=None):
+        if time.perf_counter() - getattr(self, "_last_focus_out_at", 0.0) < 0.15:
+            return
+        if self._throttle("paste_clipboard", 0.4):
+            return
+        self._refresh_paste_button()
+
+    def _clipboard_has_pasteable(self):
+        for entry in self._clipboard_entries():
+            if isinstance(entry, Image.Image):
+                width, height = entry.size
+                if width >= 1 and height >= 1 and width * height <= 100_000_000:
+                    return True
+            elif entry.lower().endswith(STILL_IMAGE_EXTS):
+                valid, _ = self._validate_still_image(entry)
+                if valid:
+                    return True
+        return False
+
+    def _refresh_paste_button(self):
+        btn = getattr(self, "paste_btn", None)
+        if btn is None:
+            return
+        if (getattr(self, "_exporting", False)
+                or self.export_mode_var.get() != "Still Images"
+                or not self._clipboard_has_pasteable()):
+            btn.configure(state="disabled")
+        else:
+            btn.configure(state="normal")
+
+    def _clipboard_command(self, args):
+        try:
+            out = subprocess.run(args, capture_output=True, timeout=2)
+        except Exception:
+            return ""
+        if out.returncode != 0:
+            return ""
+        return out.stdout.decode("utf-8", "replace")
+
+    def _parse_clipboard_uris(self, text):
+        entries = []
+        for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            line = line.strip()
+            if not line or line.startswith("#") or line in ("copy", "cut"):
+                continue
+            path = self._local_path(line)
+            if path and os.path.isfile(path):
+                entries.append(os.path.normpath(path))
+        return entries
+
+    def _linux_clipboard_files(self):
+        backends = []
+        if os.getenv("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+            backends.append("wl")
+        if os.getenv("DISPLAY") and shutil.which("xclip"):
+            backends.append("xclip")
+        if not backends:
+            if shutil.which("wl-paste"):
+                backends.append("wl")
+            if shutil.which("xclip"):
+                backends.append("xclip")
+        for backend in backends:
+            if backend == "wl":
+                types = self._clipboard_command(["wl-paste", "--list-types"]).splitlines()
+            else:
+                types = self._clipboard_command(
+                    ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"]).splitlines()
+            types = [t.strip() for t in types if t.strip()]
+            for mime in ("text/uri-list", "x-special/gnome-copied-files"):
+                if mime not in types:
+                    continue
+                if backend == "wl":
+                    text = self._clipboard_command(
+                        ["wl-paste", "--no-newline", "--type", mime])
+                else:
+                    text = self._clipboard_command(
+                        ["xclip", "-selection", "clipboard", "-t", mime, "-o"])
+                entries = self._parse_clipboard_uris(text)
+                if entries:
+                    return entries
+        return []
+
+    def _clipboard_entries(self):
+        try:
+            data = ImageGrab.grabclipboard()
+        except Exception:
+            data = None
+        if isinstance(data, Image.Image):
+            return [data]
+        if isinstance(data, (list, tuple)):
+            entries = []
+            for item in data:
+                if isinstance(item, Image.Image):
+                    entries.append(item)
+                elif isinstance(item, (str, os.PathLike)):
+                    path = str(item).strip()
+                    if path.startswith("file:"):
+                        path = self._local_path(path)
+                    if path and os.path.isfile(path):
+                        entries.append(os.path.normpath(path))
+            if entries:
+                return entries
+        if IS_MAC:
+            try:
+                out = subprocess.run(
+                    ["osascript", "-e",
+                     'set xs to the clipboard as list\nset o to ""\n'
+                     'repeat with x in xs\n'
+                     'try\nset o to o & (POSIX path of x) & linefeed\nend try\n'
+                     'end repeat\nreturn o'],
+                    capture_output=True, text=True, timeout=2)
+                if out.returncode == 0:
+                    return [p.strip() for p in out.stdout.splitlines() if p.strip()]
+            except Exception:
+                pass
+        elif IS_LINUX:
+            return self._linux_clipboard_files()
+        return []
+
+    def _save_pasted_image(self, img):
+        try:
+            width, height = img.size
+            if width < 1 or height < 1 or width * height > 100_000_000:
+                return None
+            if not self._paste_temp_dir:
+                self._paste_temp_dir = tempfile.mkdtemp(prefix="sigmaflip_paste_")
+            self._paste_counter += 1
+            path = os.path.join(self._paste_temp_dir, f"SF_paste{self._paste_counter}.png")
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            img.save(path, format="PNG", compress_level=1)
+            self._thumb_cache[path] = _THUMB_QUEUED
+            return path
+        except Exception:
+            return None
+
+    def _append_still_images(self, paths):
+        self._push_undo()
+        old_len = len(self.image_paths)
+        start = old_len
+        self.image_paths.extend(paths)
+        self.still_index = start
+        self.video_path = self.image_paths[start]
+        self._set_grid_selection({start})
+        self._update_frame_count_label()
+        self.export_btn.configure(state="normal")
+        self.update_nav_buttons_state()
+        self._update_grid_toggle_state()
+        if self._grid_window_open():
+            self._sync_visible_thumb_cells(force_content=False)
+        self.update_frame_display()
+        self.check_timing_warnings(show_popup=False)
+
+    def paste_from_clipboard(self):
+        if getattr(self, "_exporting", False):
+            return
+        if self.export_mode_var.get() != "Still Images":
+            self.play_sound('turnoff.mp3')
+            return
+        entries = self._clipboard_entries()
+        candidates = []
+        for entry in entries:
+            if isinstance(entry, Image.Image):
+                candidates.append(entry)
+            else:
+                valid, _ = self._validate_still_image(entry)
+                if valid:
+                    candidates.append(entry)
+        if not candidates:
+            self._refresh_paste_button()
+            return
+        if len(self.image_paths) + len(candidates) > MAX_FRAMES:
+            self.play_sound('warning.mp3')
+            messagebox.showwarning(
+                "Too Many Frames",
+                f"Pasting these images would exceed the {MAX_FRAMES}-frame limit.\n\n"
+                f"Currently loaded: {len(self.image_paths)}\n"
+                f"Trying to paste: {len(candidates)}"
+            )
+            return
+        paths = []
+        for entry in candidates:
+            if isinstance(entry, Image.Image):
+                path = self._save_pasted_image(entry)
+            else:
+                path = entry
+            if path:
+                paths.append(path)
+        if not paths:
+            self._refresh_paste_button()
+            return
+        if self.image_paths:
+            self._append_still_images(paths)
+        else:
+            self._open_still_images(paths, already_validated=True)
+        self.play_sound('paste.mp3')
+
+    def _register_drop_target(self, widget):
+        if widget is None or not getattr(self.root, "TkdndVersion", None):
+            return False
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind('<<Drop>>', self._on_files_dropped)
+        except Exception:
+            return False
+        return True
+
+    def _register_drop_tree(self, top):
+        stack, registered = [top], 0
+        while stack:
+            widget = stack.pop()
+            if isinstance(widget, tk.Menu):
+                continue
+            if self._register_drop_target(widget):
+                registered += 1
+            try:
+                stack.extend(widget.winfo_children())
+            except Exception:
+                pass
+        return registered
+
+    def _enable_drag_and_drop(self):
+        if not getattr(self.root, "TkdndVersion", None):
+            return False
+        return self._register_drop_tree(self.root) > 0
+
+    def _local_path(self, path):
+        if not path.startswith("file:"):
+            return path
+        parsed = urlparse(path)
+        if parsed.netloc in ("", "localhost"):
+            path = unquote(parsed.path)
+        elif re.match(r"^[A-Za-z]:$", parsed.netloc):
+            path = unquote(parsed.netloc + parsed.path)          # file://C:/x
+        else:
+            return None                                          # file://host/share
+        if IS_WINDOWS and re.match(r"^/[A-Za-z]:[/\\]", path):
+            path = path[1:]                                      # file:///C:/x
+        return path
+
+    def _existing_files(self, items):
+        paths = []
+        for item in items:
+            path = str(item).strip()
+            if not path or path.startswith("#"):
+                continue
+            if len(path) > 1 and path[0] == "{" and path[-1] == "}":
+                path = path[1:-1]
+            path = self._local_path(path)
+            if path:
+                path = os.path.normpath(path)
+            if path and os.path.isfile(path):
+                paths.append(path)
+        return paths
+
+    def _on_files_dropped(self, event):
+        action = getattr(event, "action", None) or DND_COPY
+        if getattr(self, "_exporting", False):
+            return action
+        try:
+            raw = self.root.tk.splitlist(getattr(event, "data", ""))
+        except Exception:
+            raw = [getattr(event, "data", "")]
+        self._load_paths(self._existing_files(raw))
+        return action
+
+    def _load_paths(self, paths):
+        if not paths or getattr(self, "_exporting", False):
+            return False
+        if self.export_mode_var.get() == "Still Images":
+            images = [p for p in paths if p.lower().endswith(STILL_IMAGE_EXTS)]
+            if not images:
+                self.play_sound('warning.mp3')
+                messagebox.showwarning(
+                    "Unsupported File",
+                    "Load images (PNG, JPG, BMP, WEBP), or switch to Video Frames mode.")
+                return False
+            if self.playing:
+                self.toggle_play()
+            self.play_sound('upload.mp3')
+            self._open_still_images(images)
+            return True
+        videos = [p for p in paths if p.lower().endswith(VIDEO_EXTS)]
+        if not videos:
+            self.play_sound('warning.mp3')
+            messagebox.showwarning(
+                "Unsupported File",
+                "Load a video or GIF (MP4, AVI, MOV, MKV, GIF), or switch to Still Images mode.")
+            return False
+        if self.playing:
+            self.toggle_play()
+        self.play_sound('upload.mp3')
+        self._open_video_file(videos[0])
+        return True
+
+    def _open_video_file(self, file_path):
         if not file_path.lower().endswith(VIDEO_EXTS):
             self.play_sound('warning.mp3')
             messagebox.showerror(
@@ -2354,8 +3795,12 @@ class SIGMAFLIP:
         self._cleanup_audio()
 
         self.video_path = file_path
+        self._scanned_frame_cache.clear()
         self.image_paths = []
-        self.file_name_label.configure(text=os.path.basename(file_path))
+        self._set_grid_selection(set())
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self.file_name_label.configure(text=self._display_name(os.path.basename(file_path)))
         self.export_btn.configure(state="normal")
 
         self.cap = FFmpegVideoCapture(file_path)
@@ -2430,13 +3875,13 @@ class SIGMAFLIP:
         if new_idx == old_idx:
             return
         self.still_index = new_idx
+        self._set_grid_selection({new_idx})
         self.play_sound(sound)
         self.video_path = self.image_paths[self.still_index]
         self.update_nav_buttons_state()
-        if self.current_singular_view == "grid":
+        if self._grid_window_open():
             self._update_thumb_selection(old_idx, self.still_index)
-        else:
-            self.update_frame_display()
+        self.update_frame_display()
 
     def show_prev_image(self):
         if self.still_index > 0:
@@ -2460,15 +3905,23 @@ class SIGMAFLIP:
     def update_nav_buttons_state(self):
         total = len(self.image_paths)
 
+        if hasattr(self, "goto_total_label"):
+            self.goto_total_label.configure(text=f"of {total}")
+
         if hasattr(self, "delete_frame_btn"):
             if total <= 1:
                 self.delete_frame_btn.configure(state="disabled")
             else:
                 self.delete_frame_btn.configure(state="normal")
+
         if hasattr(self, "move_left_btn"):
             last = total - 1
             self.move_left_btn.configure(state="disabled" if self.still_index <= 0 else "normal")
             self.move_right_btn.configure(state="disabled" if self.still_index >= last else "normal")
+
+        if hasattr(self, "grid_undo_btn"):
+            self.grid_undo_btn.configure(state="normal" if self._undo_stack else "disabled")
+            self.grid_redo_btn.configure(state="normal" if self._redo_stack else "disabled")
 
         if total <= 1:
             self._set_icon(self.beg_btn, 'beg', "disabled")
@@ -2501,7 +3954,6 @@ class SIGMAFLIP:
             self._set_icon(self.end_btn, 'end', "normal")
 
     def extract_audio_thread(self):
-        """Asynchronously extracts audio from video in an easily seekable format (OGG Vorbis -> MP3 -> WAV)."""
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin or not self.video_path:
             return
@@ -2589,14 +4041,32 @@ class SIGMAFLIP:
             )
         self.update_indicator_metrics(estimated_frames)
 
+    def _is_layer_separation_active(self) -> bool:
+        return bool(
+            self.advanced_settings.get("black_and_white", False)
+            and self.advanced_settings.get("highlight_layer_separation", False)
+        )
+
     def update_indicator_metrics(self, estimated_frames):
         if self.export_mode_var.get() == "Still Images":
             count = len(self.image_paths)
         else:
             count = estimated_frames
+        layer_sep = self._is_layer_separation_active()
+        total = count * 2 if (layer_sep and count > 0) else count
+        if layer_sep:
+            label_text = f"Exported Frames: {count} / {MAX_FRAMES} ({total} photos)"
+        else:
+            label_text = f"Export Frames: {total} / {MAX_FRAMES}"
+        if count > MAX_FRAMES:
+            color = ("#b91c1c", "#FF4D4D")
+        elif layer_sep:
+            color = ("#B45309", "#F5D061")
+        else:
+            color = self.main_color_adaptive
         self.limit_indicator.configure(
-            text=f"Export Frames: {count} / {MAX_FRAMES}",
-            text_color=("#b91c1c", "#FF4D4D") if count > MAX_FRAMES else self.main_color_adaptive
+            text=label_text,
+            text_color=color
         )
 
     def set_scale_mode(self, value):
@@ -2621,6 +4091,32 @@ class SIGMAFLIP:
             self.check_timing_warnings(show_popup=False)
         self.update_frame_display()
 
+    def _theme_bg_color(self):
+        return self._theme_bg[1] if ctk.get_appearance_mode().lower() == "dark" else self._theme_bg[0]
+
+    def _draw_preview_image(self, pil_img, canvas_w, canvas_h):
+        self.tk_image = ImageTk.PhotoImage(pil_img)
+        img_id = getattr(self, "_video_canvas_img_id", None)
+        if img_id is not None and self.video_canvas.type(img_id) == "image":
+            self.video_canvas.coords(img_id, canvas_w // 2, canvas_h // 2)
+            self.video_canvas.itemconfigure(img_id, image=self.tk_image)
+        else:
+            self.video_canvas.delete("all")
+            self._video_canvas_img_id = self.video_canvas.create_image(
+                canvas_w // 2, canvas_h // 2, image=self.tk_image, anchor="center"
+            )
+
+    def _recall_scanned_frame(self, key):
+        img = self._scanned_frame_cache.pop(key, None)
+        if img is not None:
+            self._scanned_frame_cache[key] = img
+        return img
+
+    def _remember_scanned_frame(self, key, img):
+        self._scanned_frame_cache[key] = img
+        if len(self._scanned_frame_cache) > _SCANNED_FRAME_CACHE_MAX:
+            self._scanned_frame_cache.pop(next(iter(self._scanned_frame_cache)))
+
     def update_frame_display(self):
         if not self.video_path:
             return
@@ -2630,53 +4126,68 @@ class SIGMAFLIP:
         canvas_w = self.video_canvas.winfo_width()
         canvas_h = self.video_canvas.winfo_height()
         if canvas_w < 10 or canvas_h < 10:
-            canvas_w, canvas_h = 320, 240
+            canvas_w, canvas_h = self.PREVIEW_DEFAULT
 
         if is_singular:
             try:
-                pil_img = Image.open(self.video_path).convert("RGBA")
+                cached = getattr(self, "_last_raw_video_frame", None)
+                if cached is not None and cached[0] == self.video_path and cached[1] == -1:
+                    pil_img = cached[2]
+                else:
+                    with Image.open(self.video_path) as raw:
+                        pil_img = raw.convert("RGBA") if raw.mode in ("RGBA", "LA", "P") else raw.convert("RGB")
+                    self._last_raw_video_frame = (self.video_path, -1, pil_img)
                 pil_img = self.apply_scaling_to_image(pil_img, canvas_w, canvas_h)
-                self.tk_image = ImageTk.PhotoImage(pil_img)
-                self.video_canvas.delete("all")
-                self.video_canvas.create_image(canvas_w // 2, canvas_h // 2, image=self.tk_image, anchor="center")
+                self._draw_preview_image(pil_img, canvas_w, canvas_h)
             except Exception as e:
                 print(f"Still image loading preview error: {e}")
             return
 
         if self.gif_img:
-            try:
-                self.gif_img.seek(int(self.current_frame_idx))
-                pil_img = self.gif_img.convert("RGBA")
-            except Exception:
-                return
+            target_frame = int(self.current_frame_idx)
+            key = (self.video_path, target_frame)
+            pil_img = self._recall_scanned_frame(key)
+            if pil_img is None:
+                try:
+                    self.gif_img.seek(target_frame)
+                    pil_img = self.gif_img.convert("RGBA")
+                except Exception:
+                    return
+                self._remember_scanned_frame(key, pil_img)
         elif self.cap:
             target_frame = int(self.current_frame_idx)
-            current_pos = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
-
-            if target_frame != current_pos:
-                self.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            key = (self.video_path, target_frame)
+            pil_img = self._recall_scanned_frame(key)
+            if pil_img is None:
                 current_pos = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+                delta = target_frame - current_pos
+                if 0 < delta <= 10 and hasattr(self.cap, "grab"):
+                    for _ in range(delta):
+                        if not self.cap.grab():
+                            break
+                elif delta != 0:
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                    current_pos = int(self.cap.get(cv2.CAP_PROP_POS_FRAMES))
+                    if self.playing and target_frame < current_pos:
+                        return
 
-            if target_frame < current_pos:
-                return
-
-            ret, frame = self.cap.read()
-            if not ret:
-                return
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(frame)
+                ret, frame = self.cap.read()
+                if not ret:
+                    return
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pil_img = Image.fromarray(frame)
+                self._remember_scanned_frame(key, pil_img)
         else:
             return
 
         pil_img = self.apply_scaling_to_image(pil_img, canvas_w, canvas_h)
-
-        self.tk_image = ImageTk.PhotoImage(pil_img)
-        self.video_canvas.delete("all")
-        self.video_canvas.create_image(canvas_w // 2, canvas_h // 2, image=self.tk_image, anchor="center")
+        self._draw_preview_image(pil_img, canvas_w, canvas_h)
 
     def request_preview_refresh(self):
-        if self.playing:
-            return
+        if self.export_mode_var.get() == "Still Images":
+            self.update_indicator_metrics(0)
+        elif self.video_path:
+            self.update_indicator_metrics(self.get_exact_export_frame_count())
         if self._preview_refresh_id is None:
             self._preview_refresh_id = self.root.after(16, self.flush_preview_refresh)
 
@@ -2685,11 +4196,13 @@ class SIGMAFLIP:
         self.update_frame_display()
 
     def apply_scaling_to_image(self, img, target_w, target_h):
+        if self.advanced_settings.get("black_and_white", False):
+            target_w, target_h = self.PREVIEW_DEFAULT
         return _apply_scaling_filter_mod(
             img, target_w, target_h,
             self.bg_type, self.scale_mode, self.get_grid_dimensions(),
             self.advanced_settings, self.bg_image_path,
-            self._exporting, self.playing,
+            False, self.playing,
             os.path.join(self.img_path, "default_watermark.png"),
             self.export_mode_var.get() != "Still Images")
 
@@ -2734,12 +4247,20 @@ class SIGMAFLIP:
         self.current_frame_idx = frame_idx
         self.timeline_slider.set(int(frame_idx))
 
-        self.update_frame_display()
+        self._schedule_scrub_render()
 
         if not self._is_scrubbing and self.playing:
             self._playback_start_time = time.perf_counter()
             self._playback_start_frame = self.current_frame_idx
             self.start_audio_at_current_frame()
+
+    def _schedule_scrub_render(self):
+        if self._scrub_render_id is None:
+            self._scrub_render_id = self.root.after_idle(self._flush_scrub_render)
+
+    def _flush_scrub_render(self):
+        self._scrub_render_id = None
+        self.update_frame_display()
 
     def start_audio_at_current_frame(self):
         if not (self.audio_enabled and self.has_audio):
@@ -2772,8 +4293,6 @@ class SIGMAFLIP:
                 self.root.after_cancel(self.after_play_id)
                 self.after_play_id = None
             self.sync_speed_widget_image()
-            if self.advanced_settings.get("performance_mode", False):
-                self.update_frame_display()
         else:
             self.playing = True
             self._set_icon(self.play_btn, 'pause')
@@ -2811,7 +4330,10 @@ class SIGMAFLIP:
             self._playback_start_frame = 0.0
             self.start_audio_at_current_frame()
 
-        self.timeline_slider.set(int(self.current_frame_idx))
+        frame_int = int(self.current_frame_idx)
+        if getattr(self, "_last_slider_frame", None) != frame_int:
+            self._last_slider_frame = frame_int
+            self.timeline_slider.set(frame_int)
         self.update_frame_display()
 
         interval = 1.0 / target_fps
@@ -2830,7 +4352,7 @@ class SIGMAFLIP:
     def _jump_video_fraction(self, digit):
         if not (self.cap or self.gif_img) or self._is_scrubbing:
             return
-        self.on_slider_scrub(int((self.total_video_frames - 1) * (digit / 9.0)))
+        self.on_slider_scrub(int((self.total_video_frames - 1) * (digit / 10.0)))
 
     def stop_playback(self):
         if self.export_mode_var.get() == "Still Images":
@@ -2851,11 +4373,23 @@ class SIGMAFLIP:
         self._last_key_times = last
         return False
 
+    def on_global_key_release(self, event):
+        if event.keysym in ("grave", "asciitilde", "quoteleft", "`", "~"):
+            self._rearrange_key_down = False
+
     def on_global_key(self, event):
         if getattr(self, "_exporting", False):
+            if event.keysym == "Escape":
+                self._request_export_cancel()
+                return "break"
             return None
         try:
-            if str(event.widget.winfo_toplevel()) != str(self.root):
+            top = str(event.widget.winfo_toplevel())
+            allowed = {str(self.root)}
+            grid_win = getattr(self, "grid_window", None)
+            if grid_win is not None and grid_win.winfo_exists():
+                allowed.add(str(grid_win))
+            if top not in allowed:
                 return None
         except Exception:
             pass
@@ -2880,6 +4414,31 @@ class SIGMAFLIP:
                 return "break"
             if ksl == "s":
                 self.export_frames()
+                return "break"
+            if ksl == "v":
+                self.paste_from_clipboard()
+                return "break"
+            if is_singular and self._grid_window_open() and ks in ("Left", "Right"):
+                if ks == "Left":
+                    self._grid_move_to_beginning()
+                else:
+                    self._grid_move_to_end()
+                return "break"
+            if is_singular and ksl == "z":
+                if shift:
+                    if self.redo_frame_action():
+                        return "break"
+                    return None
+                if self.undo_frame_action():
+                    return "break"
+                return None
+            if is_singular and ksl == "y":
+                if self.redo_frame_action():
+                    return "break"
+                return None
+            if is_singular and ksl == "a" and self._grid_window_open():
+                self._set_grid_selection(range(len(self.image_paths)))
+                self._focus_grid_frame(self.still_index)
                 return "break"
             return None
 
@@ -2912,20 +4471,29 @@ class SIGMAFLIP:
             return "break"
 
         if is_singular:
-            if ks in ("grave", "asciitilde", "`", "~"):
-                if self._rearrange_mode:
+            if ks in ("grave", "asciitilde", "quoteleft", "`", "~"):
+                if self._rearrange_key_down:
+                    return "break"
+                self._rearrange_key_down = True
+                if len(self.image_paths) > 1:
                     self.play_sound('apply.mp3')
+                    if self._rearrange_mode:
+                        self.exit_rearrange_mode()
+                    else:
+                        self.start_rearrange_mode()
+                elif self._rearrange_mode:
                     self.exit_rearrange_mode()
-                    if self.current_singular_view == "grid":
-                        self.switch_to_preview_view()
-                elif self.image_paths:
-                    self.play_sound('apply.mp3')
-                    self.start_rearrange_mode()
                 return "break"
             if ks == "BackSpace":
                 if self._throttle("delete_frame"):
                     return "break"
                 self.delete_selected_frame()
+                return "break"
+            if shift and ks in ("Left", "Right"):
+                if ks == "Left":
+                    self.jump_to_beginning()
+                else:
+                    self.jump_to_end()
                 return "break"
             if self._rearrange_mode:
                 if ks == "Return":
@@ -2946,12 +4514,6 @@ class SIGMAFLIP:
                         self.show_next_image()
                     return "break"
                 return None
-            if shift and ks == "Left":
-                self.jump_to_beginning()
-                return "break"
-            if shift and ks == "Right":
-                self.jump_to_end()
-                return "break"
             if ks == "Left":
                 self.show_prev_image()
                 return "break"
@@ -2986,6 +4548,7 @@ class SIGMAFLIP:
 
     def show_keybinds(self):
         if getattr(self, "_keybind_win", None) is not None and self._keybind_win.winfo_exists():
+            self._keybind_win.deiconify()
             self._keybind_win.lift()
             self._keybind_win.focus_force()
             return
@@ -2993,30 +4556,34 @@ class SIGMAFLIP:
         win = ctk.CTkToplevel(self.root)
         self._keybind_win = win
         win.title("Keyboard Shortcuts")
-        win.resizable(False, False)
         win.transient(self.root)
         win.configure(fg_color=("#f3f4f6", "#151515"))
+        win._sf_flat = True
         try:
             self._set_window_icon(win)
         except Exception:
             pass
 
-        attach_grid_background(win)
+        win.update_idletasks()
+        scaling = win._get_window_scaling()
+
+        def scaled(font):
+            if hasattr(font, "create_scaled_tuple"):
+                return font.create_scaled_tuple(scaling)
+            return font
+
+        title_font = scaled(self.font_title)
+        section_font = scaled(self.font_small)
+        desc_font = scaled(self.font_tiny)
+        key_font = symbol_font(self.font_family, 16, scaling=scaling)
+
+        title_metrics = tkfont.Font(root=win, font=title_font)
+        key_metrics = tkfont.Font(root=win, font=key_font)
+        desc_metrics = tkfont.Font(root=win, font=desc_font)
 
         main = self.main_color_adaptive
         sub = self.sub_color_adaptive
         accent = self.highlight_color_adaptive
-
-        pad_x, pad_y = 28, 16
-        frame = ctk.CTkFrame(win, fg_color="transparent")
-        frame.pack(fill="both", expand=True, padx=pad_x, pady=pad_y)
-
-        GridLabel(
-            frame, text="Keyboard Shortcuts", font=self.font_title,
-            text_color=main, fg_color="transparent"
-        ).pack(pady=(0, 10))
-
-        key_font = symbol_font(self.font_family, 16, scaling=frame._get_widget_scaling())
         mod_name = "\u2318" if IS_MAC else "Ctrl"
 
         sections = [
@@ -3031,50 +4598,235 @@ class SIGMAFLIP:
             ("STILL IMAGES MODE", [
                 ("\u2190 / \u2192", "Previous / next image"),
                 ("Shift+\u2190 / Shift+\u2192", "Jump to first / last image"),
-                ("Backspace", "Delete the selected image"),
+                (f"{mod_name}+\u2190 / {mod_name}+\u2192 (Grid View)", "Move selected image to first / last"),
+                ("Backspace", "Delete the selected image(s)"),
+                (f"Shift+Click / {mod_name}+Click", "Select a range / add or remove an image in the grid"),
+                (f"{mod_name}+A (Grid View)", "Select every image"),
+                (f"{mod_name}+Z", "Undo the last delete or move"),
+                (f"{mod_name}+Shift+Z / {mod_name}+Y", "Redo the last undo"),
                 ("`", "Rearrange images in grid view (Enter to select, \u2190/\u2192 to move)"),
+                (f"{mod_name}+V", "Paste images from the clipboard"),
             ]),
             ("OTHER", [
                 (f"{mod_name}+O", "Load photos or video"),
                 (f"{mod_name}+S", "Export frames"),
                 (f"{mod_name}+Shift+O", "Switch between Video and Still Images mode"),
                 ("\\", "Toggle tile linking"),
+                ("Escape", "Cancel a running export"),
             ]),
         ]
 
-        table = ctk.CTkFrame(frame, fg_color="transparent")
-        table.pack(fill="both", expand=True)
-        table.grid_columnconfigure(1, weight=1)
+        if getattr(self.root, "TkdndVersion", None):
+            sections[-1][1].append(("Drop a file", "Load it onto the window"))
 
-        row = 0
-        for sec_title, items in sections:
-            GridLabel(
-                table, text=sec_title, font=self.font_small, anchor="n",
-                text_color=accent, fg_color="transparent"
-            ).grid(row=row, column=0, columnspan=2, sticky="ew", pady=(8, 2))
-            row += 1
+        pad_x, pad_y = 28, 16
+        key_max_w = max(key_metrics.measure(k) for _, items in sections for k, _ in items)
+        desc_max_w = max(desc_metrics.measure(d) for _, items in sections for _, d in items)
+        key_col = key_max_w + 30
+        content_w = key_col + desc_max_w + 12
+        scroll_w = 16
+        left_margin = pad_x + 6
+        right_margin = pad_x + 1
+        win_w = left_margin + content_w + scroll_w + right_margin
 
+        records = []
+        cursor = 0
+        for idx, (sec_title, items) in enumerate(sections):
+            title_y = 8 if idx == 0 else cursor + 7
+            records.append(("section", title_y, sec_title))
+            cursor = title_y + 26
             for key_str, desc_str in items:
-                GridLabel(
-                    table, text=key_str, font=key_font,
-                    text_color=main, fg_color="transparent", width=190
-                ).grid(row=row, column=0, sticky="w", padx=(6, 16), pady=1)
+                records.append(("row", cursor, key_str, desc_str))
+                cursor += 27
+        content_h = max(1, cursor - 1)
 
-                GridLabel(
-                    table, text=desc_str, font=self.font_tiny,
-                    text_color=sub, fg_color="transparent"
-                ).grid(row=row, column=1, sticky="w", pady=1)
-                row += 1
+        title_linespace = title_metrics.metrics("linespace")
+        content_top = pad_y + title_linespace + 8 + 10
+        win_h = min(content_top + content_h + pad_y, 620)
 
-        frame.update_idletasks()
-        win.geometry(f"{frame.winfo_reqwidth() + 2 * pad_x}x"
-                     f"{frame.winfo_reqheight() + 2 * pad_y}")
+        canvas = tk.Canvas(win, highlightthickness=0, bd=0)
+        canvas.place(x=0, y=0, relwidth=1, relheight=1)
+        content_canvas = tk.Canvas(win, highlightthickness=0, bd=0)
+        state = {
+            "offset": 0.0,
+            "content_h": content_h,
+            "viewport_h": 1,
+            "viewport_bottom": content_top + 1,
+            "rows": [],
+            "thumb": None,
+            "drag_y": None,
+            "drag_offset": 0.0,
+            "sb_x": left_margin + content_w + scroll_w / 2,
+        }
+
+        def pick(color, mode):
+            if isinstance(color, (tuple, list)):
+                return color[0] if mode == "light" else color[-1]
+            return color
+
+        def max_offset():
+            return max(0.0, state["content_h"] - state["viewport_h"])
+
+        def apply_scroll():
+            max_off = max_offset()
+            offset = max(0.0, min(state["offset"], max_off))
+            state["offset"] = offset
+            for item, x, y in state["rows"]:
+                content_canvas.coords(item, x, y - offset)
+            thumb = state["thumb"]
+            if thumb is None:
+                return
+            if max_off <= 0:
+                canvas.itemconfigure(thumb, state="hidden")
+                return
+            canvas.itemconfigure(thumb, state="normal")
+            vh = state["viewport_h"]
+            ch = state["content_h"]
+            thumb_len = min(vh, max(20.0, vh * vh / ch))
+            y0 = content_top + (offset / max_off) * (vh - thumb_len)
+            canvas.coords(thumb, state["sb_x"], y0, state["sb_x"], y0 + thumb_len)
+
+        def scroll_by(delta):
+            state["offset"] = max(0.0, min(state["offset"] + delta, max_offset()))
+            apply_scroll()
+            return "break"
+
+        def layout(event=None):
+            if event is not None and getattr(event, "widget", None) is not win:
+                return
+            w, h = win.winfo_width(), win.winfo_height()
+            if w <= 1 or h <= 1:
+                return
+            mode = ctk.get_appearance_mode().lower()
+            bg_color, line_color = GRID_COLORS["light" if mode == "light" else "dark"]
+            main_color = pick(main, mode)
+            sub_color = pick(sub, mode)
+            accent_color = pick(accent, mode)
+            sb_color = pick(("#8c8c8c", "#696969"), mode)
+
+            canvas.configure(bg=bg_color, width=w, height=h)
+            canvas.delete("all")
+            photo = _make_grid_photo(w, h, bg_color, line_color)
+            canvas._sf_grid_photo = photo
+            canvas.create_image(0, 0, anchor="nw", image=photo, tags="grid")
+            canvas.create_text(
+                w / 2, pad_y + 4, anchor="n", text="Keyboard Shortcuts",
+                font=title_font, fill=main_color, tags="title"
+            )
+
+            viewport_h = max(10, h - content_top - pad_y)
+            state["viewport_h"] = viewport_h
+            state["viewport_bottom"] = content_top + viewport_h
+            content_canvas.place(
+                x=left_margin, y=content_top, width=content_w, height=viewport_h
+            )
+            content_canvas.configure(bg=bg_color, width=content_w, height=viewport_h)
+            content_canvas.delete("all")
+            cphoto = _make_grid_photo(
+                content_w, viewport_h, bg_color, line_color,
+                x_off=left_margin, y_off=content_top
+            )
+            content_canvas._sf_grid_photo = cphoto
+            content_canvas.create_image(0, 0, anchor="nw", image=cphoto, tags="grid")
+
+            state["rows"] = []
+            key_x = 6 + 4
+            desc_x = key_col + 4
+            for rec in records:
+                if rec[0] == "section":
+                    _, y, text = rec
+                    item = content_canvas.create_text(
+                        content_w / 2, y + 4, anchor="n", text=text,
+                        font=section_font, fill=accent_color
+                    )
+                    state["rows"].append((item, content_w / 2, y + 4))
+                else:
+                    _, y, key_str, desc_str = rec
+                    cy = y + 12.5
+                    item = content_canvas.create_text(
+                        key_x, cy, anchor="w", text=key_str,
+                        font=key_font, fill=main_color
+                    )
+                    state["rows"].append((item, key_x, cy))
+                    item = content_canvas.create_text(
+                        desc_x, cy, anchor="w", text=desc_str,
+                        font=desc_font, fill=sub_color
+                    )
+                    state["rows"].append((item, desc_x, cy))
+
+            canvas.delete("thumb")
+            state["thumb"] = canvas.create_line(
+                state["sb_x"], content_top, state["sb_x"], content_top + 1,
+                width=8, capstyle="round", fill=sb_color, tags="thumb"
+            )
+            apply_scroll()
+
+        def on_wheel(event):
+            if getattr(event, "num", None) == 4:
+                return scroll_by(-30)
+            if getattr(event, "num", None) == 5:
+                return scroll_by(30)
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return "break"
+            if IS_MAC:
+                return scroll_by(-int(delta) * 8)
+            return scroll_by(-30 if delta > 0 else 30)
+
+        def scrollbar_press(event):
+            sb_left = left_margin + content_w
+            if not (sb_left <= event.x <= sb_left + scroll_w
+                    and content_top <= event.y <= state["viewport_bottom"]):
+                return
+            if max_offset() <= 0:
+                return
+            vh = state["viewport_h"]
+            ch = state["content_h"]
+            thumb_len = min(vh, max(20.0, vh * vh / ch))
+            y0 = content_top + (state["offset"] / max_offset()) * (vh - thumb_len)
+            if not (y0 <= event.y <= y0 + thumb_len):
+                state["offset"] = ((event.y - content_top) / vh) * ch - vh / 2
+            state["drag_y"] = event.y_root
+            state["drag_offset"] = state["offset"]
+            apply_scroll()
+
+        def scrollbar_motion(event):
+            if state["drag_y"] is None:
+                return
+            vh = max(1, state["viewport_h"])
+            max_off = max_offset()
+            thumb_len = min(vh, max(20.0, vh * vh / state["content_h"]))
+            travel = vh - thumb_len
+            if travel <= 0 or max_off <= 0:
+                return
+            dy = event.y_root - state["drag_y"]
+            state["offset"] = max(0.0, min(state["drag_offset"] + dy / travel * max_off, max_off))
+            apply_scroll()
+
+        def scrollbar_release(event=None):
+            state["drag_y"] = None
+
+        canvas.bind("<Button-1>", scrollbar_press, add="+")
+        canvas.bind("<B1-Motion>", scrollbar_motion, add="+")
+        canvas.bind("<ButtonRelease-1>", scrollbar_release, add="+")
+        for widget in (win, canvas, content_canvas):
+            widget.bind("<Button-4>", on_wheel, add="+")
+            widget.bind("<Button-5>", on_wheel, add="+")
+            widget.bind("<MouseWheel>", on_wheel, add="+")
+        win.bind("<Configure>", layout, add="+")
+        win.bind("<Map>", layout, add="+")
+        win._sf_grid_refresh = layout
+
+        win.geometry(f"{win_w}x{win_h}")
+        win.resizable(False, True)
 
         def close():
             win.destroy()
             self._keybind_win = None
 
         win.protocol("WM_DELETE_WINDOW", close)
+        win.after_idle(layout)
+
 
     def _notify_export_complete(self, title, message, directory=None):
         if directory:
@@ -3084,9 +4836,9 @@ class SIGMAFLIP:
             messagebox.showinfo(title, message, parent=self.root)
 
     def start_rearrange_mode(self):
-        if self.export_mode_var.get() != "Still Images" or not self.image_paths:
+        if self.export_mode_var.get() != "Still Images" or len(self.image_paths) <= 1:
             return
-        if self.current_singular_view != "grid":
+        if not self._grid_window_open():
             self.switch_to_grid_view()
         if self._rearrange_grab:
             return
@@ -3104,19 +4856,7 @@ class SIGMAFLIP:
         total_cores = os.cpu_count() or 1
         if total_cores <= 2:
             return 1
-        if self.advanced_settings.get("performance_mode", False):
-            return max(1, min(total_cores - 1, 2))
-        return max(1, min(total_cores - 1, 6))
-
-    def set_export_priority(self, low_end_mode: bool):
-        if IS_WINDOWS:
-            try:
-                import ctypes
-                handle = ctypes.windll.kernel32.GetCurrentProcess()
-                priority = 0x00004000 if low_end_mode else 0x00000020
-                ctypes.windll.kernel32.SetPriorityClass(handle, priority)
-            except Exception:
-                pass
+        return max(1, min(total_cores - 1, 8))
 
     def _sign_and_partition(self, output_dir: str, sources: list[str], base_time: float, remove_sources: bool = False, progress_range: tuple = (0.0, 1.0), append_info: dict = None) -> tuple[int, int]:
         batch_size = max(1, int(self.advanced_settings.get("album_capacity", 100)))
@@ -3137,9 +4877,15 @@ class SIGMAFLIP:
         p_start, p_end = progress_range
         p_span = p_end - p_start
 
+        layer_sep = self._is_layer_separation_active()
+        if layer_sep:
+            source_entries = [(src, 1) for src in sources] + [(src, 2) for src in sources]
+        else:
+            source_entries = [(src, None) for src in sources]
+
         jobs = []
         folder_sets = set()
-        for src in sources:
+        for src, layer_filter in source_entries:
             if file_idx >= 100:
                 folder_idx += 1
                 file_idx = 0
@@ -3149,9 +4895,11 @@ class SIGMAFLIP:
                 file_idx = 0
                 used_in_batch = 0
             if use_parts:
-                part_dir = os.path.join(output_dir, f"SFPart_{folder_idx}")
+                rel_dir = f"SFPart_{folder_idx}"
+                part_dir = os.path.join(output_dir, rel_dir)
             else:
                 batch_label = "DCIM" if batch_index == 1 else f"DCIM_{batch_index}"
+                rel_dir = f"{batch_label}/{folder_idx}{dsi_suffix}"
                 part_dir = os.path.join(output_dir, batch_label, f"{folder_idx}{dsi_suffix}")
             os.makedirs(part_dir, exist_ok=True)
             folder_sets.add(part_dir)
@@ -3160,10 +4908,11 @@ class SIGMAFLIP:
             used_in_batch += 1
             frame_time = base_time + len(jobs) * 2
             time_str = time.strftime("%Y:%m:%d %H:%M:%S", time.localtime(frame_time))
-            jobs.append([src, os.path.join(part_dir, f"HNI_{file_idx:04d}.JPG"), time_str, frame_time])
+            filename = f"HNI_{file_idx:04d}.JPG"
+            jobs.append([src, os.path.join(part_dir, filename), time_str, frame_time, layer_filter, f"{rel_dir}/{filename}"])
 
         if not jobs:
-            return 0, len(folder_sets)
+            return 0, len(folder_sets), None
         total_jobs = len(jobs)
 
         params = {
@@ -3175,59 +4924,75 @@ class SIGMAFLIP:
             "watermark_default_path": os.path.join(self.img_path, "default_watermark.png"),
             "allow_watermark": self.export_mode_var.get() != "Still Images",
         }
-        work = [(j[0], j[1], j[2], params) for j in jobs]
+        if layer_sep:
+            n_src = len(sources)
+            work = [
+                (jobs[i][0], jobs[i][1], jobs[i][2], jobs[n_src + i][1], jobs[n_src + i][2], params)
+                for i in range(n_src)
+            ]
+        else:
+            work = [(j[0], j[1], j[2], params, j[4]) for j in jobs]
+        total_work = len(work)
 
         last_reported_pct = [-1.0]
 
         def _report(done):
-            pct = p_start + p_span * (done / max(1, total_jobs))
-            if pct - last_reported_pct[0] >= 0.01 or done == total_jobs:
+            pct = p_start + p_span * (done / max(1, total_work))
+            if pct - last_reported_pct[0] >= 0.01 or done == total_work:
                 last_reported_pct[0] = pct
                 self._ui_call(lambda p=pct: self.progress_bar.set(p))
 
         pool = None
-        is_low_end_mode = bool(self.advanced_settings.get("performance_mode", False))
-        self.set_export_priority(low_end_mode=is_low_end_mode)
         try:
-            try:
-                from concurrent.futures import ThreadPoolExecutor
-                pool = ThreadPoolExecutor(max_workers=self.get_export_worker_count())
-            except Exception as e:
-                print(f"[SIGMAFLIP] Thread pool unavailable, falling back to single-process export: {e}")
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=self.get_export_worker_count())
+        except Exception as e:
+            print(f"[SIGMAFLIP] Thread pool unavailable, falling back to single-process export: {e}")
 
-            done = 0
-            signed_count = 0
-            if pool is not None:
-                try:
-                    from concurrent.futures import as_completed
-                    futures = {pool.submit(_process_and_sign_job, w): w for w in work}
-                    done = 0
+        done = 0
+        signed_count = 0
+        if pool is not None:
+            try:
+                from concurrent.futures import as_completed
+                chunk = max(1, self.get_export_worker_count() * 2)
+                for start in range(0, total_work, chunk):
+                    if self._export_cancel:
+                        raise _ExportCancelled
+                    futures = {pool.submit(_process_and_sign_job, w): w
+                               for w in work[start:start + chunk]}
                     for fut in as_completed(futures):
                         try:
-                            ok = fut.result()
+                            res = fut.result()
                         except Exception:
-                            ok = False
-                        if ok:
-                            signed_count += 1
+                            res = 0
+                        signed_count += int(res)
                         done += 1
                         _report(done)
-                except Exception as e:
-                    print(f"[SIGMAFLIP] Threaded export failed, falling back to single-process export: {e}")
-                    pool.shutdown()
-                    pool = None
-
-            if pool is None:
+                pool.shutdown()
+            except _ExportCancelled:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
+                raise
+            except Exception as e:
+                print(f"[SIGMAFLIP] Threaded export failed, falling back to single-process export: {e}")
+                pool.shutdown()
+                pool = None
+                signed_count = 0
                 done = 0
-                for w in work:
-                    ok = _process_and_sign_job(w)
-                    if ok:
-                        signed_count += 1
-                    done += 1
-                    _report(done)
-        finally:
-            self.set_export_priority(low_end_mode=False)
 
-        for src, new_filepath, _time_str, frame_time in jobs:
+        if pool is None:
+            done = 0
+            for w in work:
+                if self._export_cancel:
+                    raise _ExportCancelled
+                res = _process_and_sign_job(w)
+                signed_count += int(res)
+                done += 1
+                _report(done)
+
+        for src, new_filepath, _time_str, frame_time, _layer_filter, _rel_path in jobs:
             if remove_sources and os.path.exists(src) and os.path.exists(new_filepath):
                 try:
                     os.unlink(src)
@@ -3238,7 +5003,23 @@ class SIGMAFLIP:
             except Exception:
                 pass
 
-        return signed_count, len(folder_sets)
+        layer_info = None
+        if layer_sep and sources:
+            n = len(sources)
+            layer_info = {
+                "l1_start": 1,
+                "l1_end": n,
+                "l2_start": n + 1,
+                "l2_end": 2 * n,
+                "l1_end_path": jobs[n - 1][5],
+                "l2_start_path": jobs[n][5],
+                "l2_end_path": jobs[2 * n - 1][5],
+                "l1_color": self.advanced_settings.get("layer1_color", "black").capitalize(),
+                "l2_color": self.advanced_settings.get("layer2_color", "red").capitalize(),
+                "swapped": bool(self.advanced_settings.get("swap_layers", False)),
+            }
+
+        return signed_count, len(folder_sets), layer_info
 
     def _commit_staged_export(self, staging_dir, final_dir):
         try:
@@ -3258,36 +5039,37 @@ class SIGMAFLIP:
             ))
             return ""
 
+    @staticmethod
+    def _format_layer_separation_note(layer_info) -> str:
+        if not layer_info:
+            return ""
+        swapped_tag = " (layers switched)" if layer_info.get("swapped") else ""
+        return (
+            f"\n\nHighlight Layer Separation{swapped_tag}:\n"
+            f"Layer 1 ({layer_info['l1_color']}): Frames {layer_info['l1_start']} to {layer_info['l1_end']}\n"
+            f"Layer 2 ({layer_info['l2_color']}): Frames {layer_info['l2_start']} to {layer_info['l2_end']}"
+        )
+
     def _stage_and_commit(self, output_dir, final_dir, sources, progress_range):
-        """Signs+partitions sources into the console layout, commits the staging dir, and
-        reports the save. Shared tail of every export pipeline; returns what the caller
-        needs to word its completion message."""
         base_time = time.time()
         append_info = self._find_append_starting_point(final_dir) if self.continuous_export else None
-        signed_count, _folder_sets = self._sign_and_partition(
+        signed_count, _folder_sets, layer_info = self._sign_and_partition(
             output_dir, sources, base_time, remove_sources=False,
             progress_range=progress_range, append_info=append_info)
+        if self._export_cancel:
+            raise _ExportCancelled
         self._ui_call(lambda: self.play_sound('save.mp3'))
         self._commit_staged_export(output_dir, final_dir)
         cache_note = self._cleanup_dsi_album_cache(final_dir) if self.console_type == "dsi" else ""
-        return signed_count, append_info, cache_note
+        return signed_count, append_info, cache_note, layer_info
 
     def _find_append_starting_point(self, target_dir: str):
-        """Where the numbering stopped in an existing export, so a new one continues it.
-
-        Returns None when there is nothing to continue. Timestamps matter as much as the
-        numbers: the DSi album is ordered by the date inside each photo, so the new frames
-        have to carry the second after the newest existing one or they land at the wrong
-        end of the timeline. Seeding that search with time.time() would date every appended
-        frame "now" and open a gap the size of the gap between the two exports.
-        """
         dsi_suffix = "NIN02" if self.console_type == "dsi" else "NIN01"
         use_parts = (self.export_structure == "parts")
         if not os.path.isdir(target_dir):
             return None
 
         def _scan_folder(path):
-            """(highest HNI number, newest photo mtime, photo count) for one part folder."""
             top, newest, count = 0, 0.0, 0
             try:
                 names = os.listdir(path)
@@ -3391,34 +5173,57 @@ class SIGMAFLIP:
         return True, f"\n\n{len(entries)} previous export folder(s) were moved into:\n{backup_dir}"
 
     def run_still_image_export_pipeline(self, output_dir: str, final_dir: str) -> None:
+        cancelled = False
         try:
             self._exporting = True
-            signed_count, append_info, cache_note = self._stage_and_commit(
+            signed_count, append_info, cache_note, layer_info = self._stage_and_commit(
                 output_dir, final_dir, self.image_paths, (0.0, 1.0))
 
-            img_word = "picture" if len(self.image_paths) == 1 else "pictures"
+            img_word = "picture" if signed_count == 1 else "pictures"
             action_desc = "appended" if append_info else "exported and structured"
             bk = getattr(self, "_export_backup_note", "")
+            layer_note = self._format_layer_separation_note(layer_info)
 
-            self._ui_call(lambda c=signed_count, note=cache_note, d=final_dir, bk=bk, w=img_word, act=action_desc: self._notify_export_complete(
+            self._ui_call(lambda c=signed_count, note=cache_note, ln=layer_note, d=final_dir, bk=bk, w=img_word, act=action_desc: self._notify_export_complete(
                 "Export Complete",
                 f"Successfully {act} {c} {w} into the DCIM directory layout!"
-                + "\n\nFiles were saved into your selected destination." + bk + note, d
+                + "\n\nFiles were saved into your selected destination." + ln + bk + note, d
             ))
+        except _ExportCancelled:
+            cancelled = True
+            self._ui_call(lambda: messagebox.showinfo(
+                "Export Cancelled",
+                "The export was cancelled. No files were written to the destination.",
+                parent=self.root))
         except Exception as e:
             self._ui_call(lambda: self.play_sound('warning.mp3'))
             self._ui_call(lambda err=e: messagebox.showerror("Export Failure", f"An error occurred during picture export:\n{str(err)}"))
         finally:
             self._exporting = False
+            if cancelled:
+                shutil.rmtree(output_dir, ignore_errors=True)
             self._ui_call(lambda: self.toggle_widgets_interactive_state(enabled=True))
-            self._ui_call(lambda: self.progress_bar.set(1.0))
-            self._ui_call(lambda: self.update_frame_display())
+            final_pct = 0.0 if cancelled else 1.0
+            self._ui_call(lambda p=final_pct: self.progress_bar.set(p))
+            self._export_cancel = False
+            self._ui_call(lambda: self._refresh_after_export())
+
+    def _request_export_cancel(self):
+        if not getattr(self, "_exporting", False):
+            return
+        self._export_cancel = True
+        self.play_sound('back.mp3')
+        try:
+            self.cancel_btn.configure(state="disabled", text="Cancelling...")
+        except Exception:
+            pass
 
     def export_frames(self) -> None:
         if not self.video_path and not self.image_paths:
             return
         if self.playing:
             self.toggle_play()
+        self._export_cancel = False
 
         if self.export_mode_var.get() == "Still Images":
             if not self.image_paths:
@@ -3485,6 +5290,7 @@ class SIGMAFLIP:
             ffmpeg_path, "-y", "-i", os.path.abspath(self.video_path),
             "-vf", f"fps=fps={target_fps}:round=near,tpad=stop_mode=clone:stop=-1",
             "-frames:v", str(exact_frames),
+            "-compression_level", "1",
             "-an", temp_pattern
         ]
 
@@ -3494,6 +5300,12 @@ class SIGMAFLIP:
             stderr_tail = []
             last_frame_pct = -1.0
             while True:
+                if self._export_cancel:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                    break
                 line = process.stderr.readline()
                 if not line:
                     break
@@ -3510,6 +5322,8 @@ class SIGMAFLIP:
                     except Exception:
                         pass
             process.wait()
+            if self._export_cancel:
+                raise _ExportCancelled
 
             temp_filenames = sorted([
                 f for f in os.listdir(temp_dir)
@@ -3531,21 +5345,28 @@ class SIGMAFLIP:
                 self._ui_call(lambda: self.file_name_label.configure(text="Timestamping, Signing & Splitting...", text_color=MAIN_COLOR))
 
                 sources = [os.path.join(temp_dir, f) for f in temp_filenames]
-                signed_count, append_info, cache_note = self._stage_and_commit(
+                signed_count, append_info, cache_note, layer_info = self._stage_and_commit(
                     output_dir, final_dir, sources, (0.05, 1.0))
 
-                self._ui_call(lambda: self.file_name_label.configure(text=os.path.basename(self.video_path), text_color=self.sub_color_adaptive))
+                self._ui_call(lambda: self.file_name_label.configure(text=self._display_name(os.path.basename(self.video_path)), text_color=self.sub_color_adaptive))
                 mode_desc = "appended to the existing export" if append_info else "exported"
                 bk = getattr(self, "_export_backup_note", "")
-                self._ui_call(lambda c=signed_count, note=cache_note, d=final_dir, bk=bk, m=mode_desc: self._notify_export_complete(
+                layer_note = self._format_layer_separation_note(layer_info)
+                self._ui_call(lambda c=signed_count, note=cache_note, ln=layer_note, d=final_dir, bk=bk, m=mode_desc: self._notify_export_complete(
                     "Export Complete",
                     f"Successfully {m} ({c} frames) into the selected directory layout!"
-                    + "\n\nFiles were saved into your selected folder." + bk + note, d
+                    + "\n\nFiles were saved into your selected folder." + ln + bk + note, d
                 ))
             else:
                 detail = "No frames were written." if process.returncode == 0 else f"FFmpeg returned code {process.returncode}."
                 self._ui_call(lambda: self.play_sound('warning.mp3'))
                 self._ui_call(lambda d=f"{detail}\n\nFFmpeg output (last lines):\n{chr(10).join(stderr_tail) or '(none)'}": messagebox.showerror("Export Failed", d))
+        except _ExportCancelled:
+            self._ui_call(lambda: messagebox.showinfo(
+                "Export Cancelled",
+                "The export was cancelled. No files were written to the destination.",
+                parent=self.root))
+            shutil.rmtree(output_dir, ignore_errors=True)
         except Exception as e:
             self._ui_call(lambda: self.play_sound('warning.mp3'))
             self._ui_call(lambda err=e: messagebox.showerror("Pipeline Failure", f"An error occurred:\n{str(err)}"))
@@ -3553,8 +5374,10 @@ class SIGMAFLIP:
             self._exporting = False
             shutil.rmtree(temp_dir, ignore_errors=True)
             self._ui_call(lambda: self.toggle_widgets_interactive_state(enabled=True))
-            self._ui_call(lambda: self.progress_bar.set(1.0))
-            self._ui_call(lambda: self.update_frame_display())
+            final_pct = 0.0 if self._export_cancel else 1.0
+            self._ui_call(lambda p=final_pct: self.progress_bar.set(p))
+            self._export_cancel = False
+            self._ui_call(lambda: self._refresh_after_export())
 
     def toggle_widgets_interactive_state(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
@@ -3565,12 +5388,24 @@ class SIGMAFLIP:
         else:
             self._set_icon(self.play_btn, 'play', state)
         self.export_btn.configure(state=state)
+        if hasattr(self, 'paste_btn'):
+            if enabled:
+                self._refresh_paste_button()
+            else:
+                self.paste_btn.configure(state="disabled")
+        if enabled:
+            self.cancel_btn.pack_forget()
+        else:
+            self.cancel_btn.configure(state="normal", text="Cancel Export")
+            self.cancel_btn.pack(pady=(0, 6))
         self.aspect_menu.configure(state=state)
         self.export_mode_menu.configure(state=state)
-        self.beg_btn.configure(state=state)
-        self.prev_btn.configure(state=state)
-        self.next_btn.configure(state=state)
-        self.end_btn.configure(state=state)
+        if enabled:
+            self.update_nav_buttons_state()
+        else:
+            for btn, key in ((self.beg_btn, 'beg'), (self.prev_btn, 'prev'),
+                             (self.next_btn, 'next'), (self.end_btn, 'end')):
+                self._set_icon(btn, key, "disabled")
         if hasattr(self, 'tile_link_btn'):
             tile_icon = 'lock' if self.tile_link_locked else 'unlock'
             if not enabled:
@@ -3586,6 +5421,9 @@ class SIGMAFLIP:
 
     def on_close(self) -> None:
         self._cleanup_audio()
+        if self._paste_temp_dir:
+            shutil.rmtree(self._paste_temp_dir, ignore_errors=True)
+            self._paste_temp_dir = None
 
         if self.cap:
             self.cap.release()
@@ -3595,6 +5433,32 @@ class SIGMAFLIP:
             self.root.after_cancel(self.after_play_id)
         if self._preview_refresh_id:
             self.root.after_cancel(self._preview_refresh_id)
+        if self._scrub_render_id:
+            self.root.after_cancel(self._scrub_render_id)
+        if getattr(self, "_thumb_refresh_id", None):
+            try:
+                self.root.after_cancel(self._thumb_refresh_id)
+            except Exception:
+                pass
+            self._thumb_refresh_id = None
+        if getattr(self, "_thumb_poll_id", None):
+            try:
+                self.root.after_cancel(self._thumb_poll_id)
+            except Exception:
+                pass
+            self._thumb_poll_id = None
+        for _ in getattr(self, "_thumb_workers", []):
+            try:
+                self._thumb_job_queue.put(None)
+            except Exception:
+                pass
+        if getattr(self, "_tooltip_win", None) is not None:
+            try:
+                if self._tooltip_win.winfo_exists():
+                    self._tooltip_win.destroy()
+            except Exception:
+                pass
+            self._tooltip_win = None
 
         self.save_user_settings()
         self.root.destroy()

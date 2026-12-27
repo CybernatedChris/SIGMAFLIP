@@ -1,11 +1,48 @@
 import os
+import sys
 import customtkinter as ctk
 import tkinter as tk
-from sf.config import draw_grid_on_canvas
+from sf.config import GRID_COLORS, _make_grid_photo
 
 _INTERACTIVE = (ctk.CTkButton, ctk.CTkEntry, ctk.CTkSwitch, ctk.CTkSlider,
                 ctk.CTkOptionMenu, ctk.CTkSegmentedButton, ctk.CTkCheckBox)
-_CONTAINER = (ctk.CTkFrame, tk.Frame)
+_CONTAINER = (ctk.CTkFrame, tk.Frame, tk.Canvas)
+
+_GRAY_SELECTED = ("#64748B", "#94A3B8")
+_GRAY_SELECTED_HOVER = ("#475569", "#CBD5E1")
+_GRAY_SELECTED_TEXT = ("#FFFFFF", "#0F172A")
+_GRAY_SELECTED_OFF = ("#CBD5E1", "#475569")
+_GRAY_SELECTED_OFF_TEXT = ("#64748B", "#CBD5E1")
+_GRAY_IDLE = ("#E2E8F0", "#2B2B2B")
+_GRAY_IDLE_HOVER = ("#CBD5E1", "#3F3F46")
+_GRAY_IDLE_TEXT = ("#1E293B", "#E2E8F0")
+_GRAY_IDLE_OFF = ("#F1F5F9", "#242424")
+_GRAY_IDLE_OFF_TEXT = ("#94A3B8", "#6B7280")
+_GRAY_BORDER = ("#94A3B8", "#475569")
+
+
+def _bind_button_state_style(button, enabled_fg, enabled_hover, enabled_text,
+                             disabled_fg, disabled_hover, disabled_text):
+    original = button.configure
+
+    def apply(enabled):
+        original(
+            fg_color=enabled_fg if enabled else disabled_fg,
+            hover_color=enabled_hover if enabled else disabled_hover,
+            text_color=enabled_text if enabled else disabled_text,
+            text_color_disabled=disabled_text,
+        )
+
+    def configure(*args, **kwargs):
+        state = kwargs.get("state")
+        result = original(*args, **kwargs)
+        if state is not None:
+            apply(state != "disabled")
+        return result
+
+    button.configure = configure
+    apply(True)
+    return button
 
 
 def set_interactive_state(widget, enabled, skip=()):
@@ -22,7 +59,6 @@ def set_interactive_state(widget, enabled, skip=()):
 
 
 def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, settings, on_change_callback, set_icon_fn, get_export_structure=None, get_console_type=None, theme_bg=None, get_exporting=None, get_export_mode=None):
-    """Modeless Advanced Settings window: solid cards floating on the grid backdrop."""
     adv = ctk.CTkToplevel(parent)
     adv.withdraw()
     adv.title("Advanced Settings")
@@ -43,38 +79,120 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
     adv.geometry(f"+{x}+{y}")
     adv.deiconify()
 
-    frame = ctk.CTkScrollableFrame(adv, fg_color=theme_bg, corner_radius=0)
-    frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+    init_mode = ctk.get_appearance_mode().lower()
+    init_bg = GRID_COLORS["light" if init_mode == "light" else "dark"][0]
 
-    content_grid = tk.Canvas(frame, highlightthickness=0, bd=0)
-    content_grid.place(x=0, y=0, relwidth=1, relheight=1)
+    container = tk.Frame(adv, bg=init_bg, bd=0, highlightthickness=0)
+    container.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
 
-    def _redraw_grid(event=None):
-        try:
-            if not adv.winfo_exists():
+    scroll_canvas = tk.Canvas(container, bg=init_bg, highlightthickness=0, bd=0, yscrollincrement=10)
+    grid_state = {"w": 0, "h": 0, "mode": None, "item": None, "total_h": 650}
+    cards = []
+
+    def _on_scrollbar(*args):
+        if args and args[0] == "moveto":
+            try:
+                frac = float(args[1])
+            except (TypeError, ValueError):
                 return
-            w = content_grid.winfo_width()
-            h = content_grid.winfo_height()
-            if w > 1 and h > 1:
-                draw_grid_on_canvas(content_grid, w, h, ctk.get_appearance_mode().lower())
+            total_h = max(10, int(grid_state["total_h"]))
+            view_h = max(1, scroll_canvas.winfo_height())
+            max_y = max(0, total_h - view_h)
+            snapped_y = int(round((frac * total_h) / 10.0) * 10)
+            snapped_y = max(0, min(snapped_y, (max_y // 10) * 10))
+            scroll_canvas.yview_moveto(snapped_y / float(total_h))
+            return
+        scroll_canvas.yview(*args)
+
+    scrollbar = ctk.CTkScrollbar(container, orientation="vertical", command=_on_scrollbar, bg_color=theme_bg)
+    scroll_canvas.configure(yscrollcommand=scrollbar.set)
+    scroll_canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    def redraw_grid(event=None):
+        try:
+            if not scroll_canvas.winfo_exists():
+                return
+            mode = ctk.get_appearance_mode().lower()
+            bg_color, line_color = GRID_COLORS["light" if mode == "light" else "dark"]
+            scroll_canvas.configure(bg=bg_color)
+            container.configure(bg=bg_color)
+            w = scroll_canvas.winfo_width()
+            h = max(scroll_canvas.winfo_height(), int(grid_state["total_h"]))
+            if w > 1 and h > 1 and (w, h, mode) != (grid_state["w"], grid_state["h"], grid_state["mode"]):
+                grid_state.update(w=w, h=h, mode=mode)
+                photo = _make_grid_photo(w, h, bg_color, line_color)
+                scroll_canvas._sf_grid_photo = photo
+                if grid_state["item"] is None:
+                    grid_state["item"] = scroll_canvas.create_image(
+                        0, 0, anchor="nw", image=photo, tags="sf_fixed_grid"
+                    )
+                else:
+                    scroll_canvas.itemconfigure(grid_state["item"], image=photo)
+                    scroll_canvas.coords(grid_state["item"], 0, 0)
+                scroll_canvas.tag_lower("sf_fixed_grid")
         except Exception:
             pass
 
-    adv._adv_grid_redraw = _redraw_grid
-    adv.after(150, _redraw_grid)
+    adv._adv_grid_redraw = redraw_grid
+    frame = scroll_canvas
 
     card_bg = ("#ffffff", "#1e1e1e")
     card_border = ("#e5e7eb", "#2a2a2a")
     PADX = 16
 
+    def _layout_cards(event=None):
+        try:
+            if not scroll_canvas.winfo_exists():
+                return
+            w = scroll_canvas.winfo_width()
+            if w <= 1:
+                return
+            card_w = max(100, w - 2 * PADX)
+            y = 14
+            for card, win_id in cards:
+                scroll_canvas.itemconfigure(win_id, width=card_w)
+                scroll_canvas.coords(win_id, PADX, y)
+                y += card.winfo_reqheight() + 28
+            raw_h = max(y - 14, scroll_canvas.winfo_height())
+            total_h = ((raw_h + 9) // 10) * 10
+            grid_state["total_h"] = total_h
+            scroll_canvas.configure(scrollregion=(0, 0, w, total_h))
+            redraw_grid()
+        except Exception:
+            pass
+
+    def _on_canvas_configure(event=None):
+        _layout_cards(event)
+
+    scroll_canvas.bind("<Configure>", _on_canvas_configure, add="+")
+
+    def _on_mousewheel(event):
+        if scroll_canvas.yview() == (0.0, 1.0):
+            return
+        if sys.platform.startswith("win"):
+            steps = -2 if event.delta > 0 else 2
+            scroll_canvas.yview_scroll(steps, "units")
+        elif sys.platform == "darwin":
+            steps = -1 if event.delta > 0 else 1
+            scroll_canvas.yview_scroll(steps, "units")
+        else:
+            scroll_canvas.yview_scroll(-2 if event.num == 4 else 2, "units")
+
+    adv.bind("<MouseWheel>", _on_mousewheel, add="+")
+    adv.bind("<Button-4>", _on_mousewheel, add="+")
+    adv.bind("<Button-5>", _on_mousewheel, add="+")
+
     def make_card(master):
-        card = ctk.CTkFrame(master, fg_color=card_bg, corner_radius=8,
+        card = ctk.CTkFrame(master, fg_color=card_bg, bg_color=theme_bg, corner_radius=8,
                             border_width=1, border_color=card_border)
         card._sf_flat = True
+        win_id = scroll_canvas.create_window(PADX, 14, anchor="nw", window=card)
+        cards.append((card, win_id))
+        card.bind("<Configure>", _layout_cards, add="+")
         return card
 
     card_rendering = make_card(frame)
-    card_rendering.pack(fill="x", padx=PADX, pady=(14, 14))
 
     ctk.CTkLabel(
         card_rendering,
@@ -132,32 +250,40 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
     jpg_quality_entry.bind("<FocusOut>", on_jpg_quality_change)
 
     bw_var = tk.BooleanVar(value=settings.get("black_and_white", False))
+    highlight_sep_var = tk.BooleanVar(value=settings.get("highlight_layer_separation", False))
+    swap_layers_var = tk.BooleanVar(value=settings.get("swap_layers", False))
+
+    def _sync_layer_controls_state(exporting=False):
+        bw_on = bw_var.get()
+        sep_on = bw_on and highlight_sep_var.get()
+        bw_state = "disabled" if exporting else ("normal" if bw_on else "disabled")
+        sep_state = "disabled" if exporting else ("normal" if sep_on else "disabled")
+        for btn in getattr(dither_frame, "_dither_buttons", ()):
+            btn.configure(state=bw_state)
+        for widget in (invert_switch, highlight_sep_switch):
+            widget.configure(state=bw_state)
+        for widget in (layer1_seg, layer2_seg, swap_layers_switch):
+            widget.configure(state=sep_state)
+        refresh = getattr(dither_frame, "_refresh_dither", None)
+        if refresh is not None:
+            refresh()
+
     def toggle_bw():
         val = bw_var.get()
         settings["black_and_white"] = val
-        if val:
-            menu = getattr(dither_frame, "_dither_menu", None)
-            if menu is not None:
-                menu.configure(state="normal")
-            perf_switch.configure(state="normal")
-            invert_switch.configure(state="normal")
-        else:
-            menu = getattr(dither_frame, "_dither_menu", None)
-            if menu is not None:
-                menu.configure(state="disabled")
-            perf_switch.configure(state="disabled")
-            invert_switch.configure(state="disabled")
-            if perf_var.get():
-                perf_var.set(False)
-                settings["performance_mode"] = False
+        if not val:
             if invert_var.get():
                 invert_var.set(False)
                 settings["invert_bw"] = False
+            if highlight_sep_var.get():
+                highlight_sep_var.set(False)
+                settings["highlight_layer_separation"] = False
+        _sync_layer_controls_state(exporting=bool(get_exporting and get_exporting()))
         on_change_callback()
 
     bw_switch = ctk.CTkSwitch(
         card_rendering,
-        text="Pure Black & White (Binary Mode)",
+        text="Dither Mode",
         font=fonts['small'],
         text_color=main_color,
         variable=bw_var,
@@ -184,26 +310,138 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         invert_switch.configure(state="disabled")
     invert_switch.pack(anchor="w", padx=PADX, pady=6)
 
-    perf_var = tk.BooleanVar(value=settings.get("performance_mode", False))
-    def toggle_perf():
-        settings["performance_mode"] = perf_var.get()
+    def toggle_highlight_sep():
+        settings["highlight_layer_separation"] = highlight_sep_var.get()
+        _sync_layer_controls_state(exporting=bool(get_exporting and get_exporting()))
         on_change_callback()
 
-    perf_switch = ctk.CTkSwitch(
+    highlight_sep_switch = ctk.CTkSwitch(
         card_rendering,
-        text="Performance Mode",
+        text="Highlight Layer Separation",
         font=fonts['small'],
         text_color=main_color,
-        variable=perf_var,
-        command=toggle_perf,
+        variable=highlight_sep_var,
+        command=toggle_highlight_sep,
         progress_color=highlight_color
     )
     if not bw_var.get():
-        perf_switch.configure(state="disabled")
-    perf_switch.pack(anchor="w", padx=PADX, pady=6)
+        highlight_sep_switch.configure(state="disabled")
+    highlight_sep_switch.pack(anchor="w", padx=PADX, pady=6)
+
+    layer_color_map = {"Black": "black", "Red": "red", "Blue": "blue"}
+    rev_layer_color_map = {v: k for k, v in layer_color_map.items()}
+
+    def _make_choice_seg(master, values, command, initial):
+        seg = ctk.CTkSegmentedButton(
+            master,
+            values=values,
+            font=fonts['tiny'],
+            height=32,
+            selected_color=_GRAY_SELECTED,
+            selected_hover_color=_GRAY_SELECTED_HOVER,
+            unselected_color=_GRAY_IDLE,
+            unselected_hover_color=_GRAY_IDLE_HOVER,
+            fg_color=_GRAY_BORDER,
+            text_color=_GRAY_IDLE_TEXT,
+            border_width=2
+        )
+        original_configure = seg.configure
+        original_set = seg.set
+
+        def paint(value):
+            enabled = getattr(seg, "_state", "normal") != "disabled"
+            for val, btn in seg._buttons_dict.items():
+                chosen = val == value
+                if enabled:
+                    bg = _GRAY_SELECTED if chosen else _GRAY_IDLE
+                    hover = _GRAY_SELECTED_HOVER if chosen else _GRAY_IDLE_HOVER
+                    fg = _GRAY_SELECTED_TEXT if chosen else _GRAY_IDLE_TEXT
+                    disabled_fg = _GRAY_SELECTED_OFF_TEXT if chosen else _GRAY_IDLE_OFF_TEXT
+                else:
+                    bg = _GRAY_SELECTED_OFF if chosen else _GRAY_IDLE_OFF
+                    hover = bg
+                    fg = _GRAY_SELECTED_OFF_TEXT if chosen else _GRAY_IDLE_OFF_TEXT
+                    disabled_fg = fg
+                try:
+                    btn.configure(fg_color=bg, hover_color=hover,
+                                  text_color=fg, text_color_disabled=disabled_fg)
+                except Exception:
+                    pass
+
+        def configure(*args, **kwargs):
+            result = original_configure(*args, **kwargs)
+            paint(seg.get())
+            return result
+
+        def set_value(value, *args, **kwargs):
+            result = original_set(value, *args, **kwargs)
+            paint(seg.get())
+            return result
+
+        def on_change(val):
+            paint(val)
+            command(val)
+
+        seg.configure = configure
+        seg.set = set_value
+        seg.configure(command=on_change)
+        seg.set(initial)
+        return seg
+
+    def _make_layer_picker(setting_key, title, default_color):
+        def _pick(val):
+            settings[setting_key] = layer_color_map.get(val, default_color)
+            on_change_callback()
+
+        ctk.CTkLabel(
+            card_rendering,
+            text=title,
+            font=fonts['tiny'],
+            text_color=sub_color,
+            fg_color="transparent"
+        ).pack(anchor="w", padx=PADX, pady=(6, 2))
+        seg = _make_choice_seg(
+            card_rendering,
+            list(layer_color_map.keys()),
+            _pick,
+            rev_layer_color_map.get(settings.get(setting_key, default_color), rev_layer_color_map[default_color])
+        )
+        seg.pack(fill="x", padx=PADX, pady=(0, 4))
+        return seg
+
+    layer1_seg = _make_layer_picker("layer1_color", "Layer 1 Color", "black")
+    layer2_seg = _make_layer_picker("layer2_color", "Layer 2 Color", "red")
+
+    def toggle_swap_layers():
+        settings["swap_layers"] = swap_layers_var.get()
+        on_change_callback()
+
+    swap_layers_switch = ctk.CTkSwitch(
+        card_rendering,
+        text="Switch Layers",
+        font=fonts['small'],
+        text_color=main_color,
+        variable=swap_layers_var,
+        command=toggle_swap_layers,
+        progress_color=highlight_color
+    )
+    swap_layers_switch.pack(anchor="w", padx=PADX, pady=(4, 2))
+
+    ctk.CTkLabel(
+        card_rendering,
+        text="Dark pixels go to Layer 1 and highlights/mid-tones to Layer 2. This is a general visual idea of what importing into different layers would look like.",
+        font=fonts['tiny'],
+        text_color=sub_color,
+        fg_color="transparent",
+        wraplength=310,
+        justify="left",
+        anchor="w"
+    ).pack(fill="x", padx=PADX, pady=(2, 6))
 
     dither_frame = ctk.CTkFrame(card_rendering, fg_color="transparent")
     dither_frame.pack(fill="x", padx=PADX, pady=(8, 4))
+
+    _sync_layer_controls_state(exporting=bool(get_exporting and get_exporting()))
 
     ctk.CTkLabel(
         dither_frame,
@@ -211,7 +449,7 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         font=fonts['small'],
         text_color=sub_color,
         fg_color="transparent"
-    ).pack(side=tk.LEFT, padx=(0, 10))
+    ).pack(anchor="w", pady=(0, 4))
 
     dither_modes = [
         "None",
@@ -221,7 +459,7 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         "Bayer 4x4",
         "Bayer 8x8",
         "Blue Noise 64x64",
-        "Flipnote Memory Saver (Experimental)",
+        "Flipnote Memory Saver",
         "Atkinson",
         "Jarvis-Judice-Ninke",
         "Sierra 3-Row",
@@ -234,37 +472,94 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
     ]
 
     dither_current = tk.StringVar(value=settings.get("dither_mode", "None"))
+    dither_buttons = []
+
+    def refresh_dither_buttons():
+        current = dither_current.get()
+        for name, btn in dither_buttons:
+            chosen = name == current
+            enabled = str(btn.cget("state")) != "disabled"
+            if enabled:
+                bg = _GRAY_SELECTED if chosen else _GRAY_IDLE
+                hover = _GRAY_SELECTED_HOVER if chosen else _GRAY_IDLE_HOVER
+                fg = _GRAY_SELECTED_TEXT if chosen else _GRAY_IDLE_TEXT
+                off = _GRAY_SELECTED_OFF_TEXT if chosen else _GRAY_IDLE_OFF_TEXT
+            else:
+                bg = _GRAY_SELECTED_OFF if chosen else _GRAY_IDLE_OFF
+                hover = bg
+                fg = _GRAY_SELECTED_OFF_TEXT if chosen else _GRAY_IDLE_OFF_TEXT
+                off = fg
+            try:
+                btn.configure(fg_color=bg, hover_color=hover,
+                              text_color=fg, text_color_disabled=off)
+            except Exception:
+                pass
 
     def pick_dither(val):
+        if dither_current.get() == val:
+            return
         dither_current.set(val)
         settings["dither_mode"] = val
+        refresh_dither_buttons()
         on_change_callback()
 
-    def _build_dither_late():
-        dither_menu = ctk.CTkOptionMenu(
-            dither_frame,
-            values=dither_modes,
-            variable=dither_current,
-            command=pick_dither,
-            fg_color=("#e2e8f0", "#2b2b2b"),
-            button_color=("#cbd5e1", "#334155"),
-            button_hover_color=highlight_color,
-            dropdown_fg_color=("#ffffff", "#2b2b2b"),
-            dropdown_hover_color=highlight_color,
-            dropdown_text_color=("#1e293b", "#E2E8F0"),
-            text_color=("#1e293b", "#E2E8F0"),
-            font=fonts['tiny'], dropdown_font=fonts['tiny']
-        )
-        dither_menu.set(dither_current.get())
-        dither_menu.pack(side=tk.LEFT, fill="x", expand=True)
-        dither_frame._dither_menu = dither_menu
-        if not bw_var.get():
-            dither_menu.configure(state="disabled")
+    dither_grid = ctk.CTkFrame(dither_frame, fg_color="transparent")
+    dither_grid.pack(fill="x")
+    dither_grid.grid_columnconfigure(0, weight=1, uniform="dither")
+    dither_grid.grid_columnconfigure(1, weight=1, uniform="dither")
 
-    adv.after(10, _build_dither_late)
+    for i, mode in enumerate(dither_modes):
+        mode_btn = ctk.CTkButton(
+            dither_grid,
+            text=mode,
+            font=fonts['tiny'],
+            height=24,
+            fg_color=_GRAY_IDLE,
+            hover_color=_GRAY_IDLE_HOVER,
+            text_color=_GRAY_IDLE_TEXT,
+            command=lambda m=mode: pick_dither(m)
+        )
+        mode_btn.grid(row=i // 2, column=i % 2, sticky="ew", padx=2, pady=1)
+        dither_buttons.append((mode, mode_btn))
+
+    dither_frame._dither_buttons = [btn for _mode, btn in dither_buttons]
+    dither_frame._refresh_dither = refresh_dither_buttons
+    refresh_dither_buttons()
+    _sync_layer_controls_state(exporting=bool(get_exporting and get_exporting()))
+
+    brightness_frame = ctk.CTkFrame(card_rendering, fg_color="transparent")
+    brightness_frame.pack(fill="x", padx=PADX, pady=(12, 4))
+
+    brightness_label_var = tk.StringVar(value=f"Brightness: {settings.get('brightness', 1.0):.2f}x")
+    ctk.CTkLabel(
+        brightness_frame,
+        textvariable=brightness_label_var,
+        font=fonts['small'],
+        text_color=sub_color,
+        fg_color="transparent"
+    ).pack(anchor="w")
+
+    def on_brightness_change(val):
+        brightness_val = float(val)
+        settings["brightness"] = brightness_val
+        brightness_label_var.set(f"Brightness: {brightness_val:.2f}x")
+        on_change_callback()
+
+    brightness_slider = ctk.CTkSlider(
+        brightness_frame,
+        from_=0.2,
+        to=2.0,
+        number_of_steps=18,
+        button_color=main_color,
+        button_hover_color=highlight_color,
+        progress_color=main_color,
+        command=on_brightness_change
+    )
+    brightness_slider.set(settings.get("brightness", 1.0))
+    brightness_slider.pack(fill="x", pady=(5, 0))
 
     contrast_frame = ctk.CTkFrame(card_rendering, fg_color="transparent")
-    contrast_frame.pack(fill="x", padx=PADX, pady=(12, 14))
+    contrast_frame.pack(fill="x", padx=PADX, pady=(8, 14))
 
     contrast_label_var = tk.StringVar(value=f"Contrast: {settings.get('contrast', 1.0):.2f}x")
     ctk.CTkLabel(
@@ -295,7 +590,6 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
     contrast_slider.pack(fill="x", pady=(5, 0))
 
     card_watermark = make_card(frame)
-    card_watermark.pack(fill="x", padx=PADX, pady=(14, 14))
 
     ctk.CTkLabel(
         card_watermark,
@@ -350,23 +644,31 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         wm_path_var.set("Default watermark")
         on_change_callback()
 
-    ctk.CTkButton(
-        wm_btn_row,
-        text="Browse...",
-        font=fonts['tiny'],
-        fg_color=("#2563eb", "#3b82f6"),
-        hover_color=highlight_color,
-        text_color="#ffffff",
-        command=browse_watermark
+    _bind_button_state_style(
+        ctk.CTkButton(
+            wm_btn_row,
+            text="Browse...",
+            font=fonts['tiny'],
+            fg_color=_GRAY_SELECTED,
+            hover_color=_GRAY_SELECTED_HOVER,
+            text_color=_GRAY_SELECTED_TEXT,
+            command=browse_watermark
+        ),
+        _GRAY_SELECTED, _GRAY_SELECTED_HOVER, _GRAY_SELECTED_TEXT,
+        _GRAY_SELECTED_OFF, _GRAY_SELECTED_OFF, _GRAY_SELECTED_OFF_TEXT
     ).pack(side="left", expand=True, fill="x", padx=(0, 4))
-    ctk.CTkButton(
-        wm_btn_row,
-        text="Reset",
-        font=fonts['tiny'],
-        fg_color=("#6b7280", "#4b5563"),
-        hover_color=highlight_color,
-        text_color="#ffffff",
-        command=reset_watermark_file
+    _bind_button_state_style(
+        ctk.CTkButton(
+            wm_btn_row,
+            text="Reset",
+            font=fonts['tiny'],
+            fg_color=_GRAY_SELECTED,
+            hover_color=_GRAY_SELECTED_HOVER,
+            text_color=_GRAY_SELECTED_TEXT,
+            command=reset_watermark_file
+        ),
+        _GRAY_SELECTED, _GRAY_SELECTED_HOVER, _GRAY_SELECTED_TEXT,
+        _GRAY_SELECTED_OFF, _GRAY_SELECTED_OFF, _GRAY_SELECTED_OFF_TEXT
     ).pack(side="left", expand=True, fill="x", padx=(4, 0))
 
     pos_map = {"Top Left": "topleft", "Top Right": "topright",
@@ -377,18 +679,15 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         settings["watermark_position"] = pos_map.get(val, "bottomright")
         on_change_callback()
 
-    pos_seg = ctk.CTkSegmentedButton(
+    pos_seg = _make_choice_seg(
         card_watermark,
-        values=list(pos_map.keys()),
-        command=on_pos_select,
-        font=fonts['tiny'],
-        selected_color=highlight_color,
-        selected_hover_color=highlight_color
+        list(pos_map.keys()),
+        on_pos_select,
+        rev_pos_map.get(settings.get("watermark_position", "bottomright"), "Bottom Right")
     )
-    pos_seg.set(rev_pos_map.get(settings.get("watermark_position", "bottomright"), "Bottom Right"))
     pos_seg.pack(fill="x", padx=PADX, pady=10)
 
-    scale_label_var = tk.StringVar(value=f"Scale: {settings.get('watermark_scale', 40)}% width")
+    scale_label_var = tk.StringVar(value=f"Scale: {settings.get('watermark_scale', 50)}% width")
     ctk.CTkLabel(
         card_watermark,
         textvariable=scale_label_var,
@@ -405,19 +704,18 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
 
     scale_slider = ctk.CTkSlider(
         card_watermark,
-        from_=5,
-        to=60,
-        number_of_steps=55,
+        from_=20,
+        to=80,
+        number_of_steps=60,
         button_color=main_color,
         button_hover_color=highlight_color,
         progress_color=main_color,
         command=on_scale_change
     )
-    scale_slider.set(settings.get("watermark_scale", 40))
+    scale_slider.set(settings.get("watermark_scale", 50))
     scale_slider.pack(fill="x", padx=PADX, pady=(4, 14))
 
     card_export = make_card(frame)
-    card_export.pack(fill="x", padx=PADX, pady=(14, 14))
 
     ctk.CTkLabel(
         card_export,
@@ -490,6 +788,7 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
 
     pit_dir_var = tk.StringVar(value=settings.get("pit_dir", ""))
     pit_status_var = tk.StringVar(value="")
+    pit_auto_var = tk.BooleanVar(value=settings.get("pit_auto_delete", True))
 
     pit_dir_label = ctk.CTkLabel(
         card_export,
@@ -509,14 +808,18 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
             settings["pit_dir"] = chosen
             pit_status_var.set("")
 
-    browse_btn = ctk.CTkButton(
-        card_export,
-        text="Browse Root...",
-        font=fonts['small'],
-        fg_color=("#2563eb", "#3b82f6"),
-        hover_color=highlight_color,
-        text_color="#ffffff",
-        command=browse_pit_dir
+    browse_btn = _bind_button_state_style(
+        ctk.CTkButton(
+            card_export,
+            text="Browse Root...",
+            font=fonts['small'],
+            fg_color=_GRAY_SELECTED,
+            hover_color=_GRAY_SELECTED_HOVER,
+            text_color=_GRAY_SELECTED_TEXT,
+            command=browse_pit_dir
+        ),
+        _GRAY_SELECTED, _GRAY_SELECTED_HOVER, _GRAY_SELECTED_TEXT,
+        _GRAY_SELECTED_OFF, _GRAY_SELECTED_OFF, _GRAY_SELECTED_OFF_TEXT
     )
     browse_btn.pack(pady=(0, 4))
 
@@ -530,8 +833,9 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         if not os.path.isfile(pit):
             pit_status_var.set(f"No pit.bin found at:\n{pit}")
             return
-        if not messagebox.askyesno("Delete pit.bin", f"Delete stale album cache?\n\n{pit}"):
-            return
+        if not pit_auto_var.get():
+            if not messagebox.askyesno("Delete pit.bin", f"Delete stale album cache?\n\n{pit}"):
+                return
         try:
             os.unlink(pit)
             pit_status_var.set("Deleted stale album cache.")
@@ -548,6 +852,21 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
         command=delete_pit
     )
     delete_btn.pack(pady=(0, 4))
+
+    def toggle_pit_auto():
+        settings["pit_auto_delete"] = pit_auto_var.get()
+        on_change_callback()
+
+    pit_auto_switch = ctk.CTkSwitch(
+        card_export,
+        text="Auto delete without confirming",
+        font=fonts['small'],
+        text_color=main_color,
+        variable=pit_auto_var,
+        command=toggle_pit_auto,
+        progress_color=highlight_color
+    )
+    pit_auto_switch.pack(anchor="w", padx=PADX, pady=(2, 4))
 
     ctk.CTkLabel(
         card_export,
@@ -578,14 +897,13 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
 
     if get_exporting is not None:
         def apply_state(exporting, still_mode):
-            menu = getattr(dither_frame, "_dither_menu", None)
-            gated = (menu, perf_switch, invert_switch) if menu is not None else (perf_switch, invert_switch)
-            gated_state = "disabled" if exporting else ("normal" if bw_var.get() else "disabled")
-            for widget in gated:
-                widget.configure(state=gated_state)
+            gated = (invert_switch, highlight_sep_switch,
+                     layer1_seg, layer2_seg, swap_layers_switch)
+            gated += tuple(getattr(dither_frame, "_dither_buttons", ()))
+            _sync_layer_controls_state(exporting=exporting)
             set_interactive_state(
                 frame, not exporting,
-                skip=gated + (capacity_entry, browse_btn, delete_btn, card_watermark))
+                skip=gated + (capacity_entry, browse_btn, delete_btn, pit_auto_switch, card_watermark))
             set_interactive_state(card_watermark, not (exporting or still_mode))
         last = {"exporting": None, "still": None}
         def poll_state():
@@ -600,11 +918,18 @@ def show_advanced_dialog(parent, fonts, main_color, sub_color, highlight_color, 
             adv.after(300, poll_state)
         poll_state()
 
-    adv.geometry("+30000+30000")
     adv.deiconify()
-    for _ in range(6):
-        adv.update()
-    adv.geometry(f"+{x}+{y}")
+    adv.lift()
     adv.update_idletasks()
+    adv.update()
 
+    def _ensure_visible():
+        try:
+            if adv.winfo_exists() and adv.state() == "withdrawn":
+                adv.deiconify()
+                adv.lift()
+        except Exception:
+            pass
+
+    adv.after(80, _ensure_visible)
     return adv

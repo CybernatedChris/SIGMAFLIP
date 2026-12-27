@@ -5,3 +5,4 @@ fonttools
 opencv-python
 pycryptodome
 numba
+tkinterdnd2                                               
